@@ -1,7 +1,7 @@
 /*
  * Linux cfg80211 driver
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -20,7 +20,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -96,9 +96,6 @@
 #ifdef WL_NAN
 #include <wl_cfgnan.h>
 #endif /* WL_NAN */
-#ifdef WL_BAM
-#include <wl_bam.h>
-#endif  /* WL_BAM */
 #include <dhd_dbg.h>
 
 struct wl_conf;
@@ -123,6 +120,15 @@ struct wl_ibss;
 #error "WL_SAE is for dongle-offload and WL_CLIENT_SAE is for wpa_supplicant. Please choose one."
 #endif
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 10, 0))
+#undef WL_6G_BAND
+#undef WL_5P9G
+#undef WL_P2P_6G
+#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(3, 10, 0) */
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 3, 0))
+#undef WL_SUPPORT_BACKPORTED_KPATCHES
+#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(3, 3, 0) */
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0))
 #ifndef WL_CLIENT_SAE
 #define WL_CLIENT_SAE
@@ -138,10 +144,8 @@ struct wl_ibss;
 #define WL_GCMP_SUPPORT
 #endif /* WL_GCMP_SUPPORT */
 
-#ifdef OEM_ANDROID
 /* mandatory for Android 11 */
 #define WL_ACT_FRAME_MAC_RAND
-#endif
 
 /* WPA3 R2 */
 #ifndef WL_SAE_FT
@@ -175,10 +179,8 @@ struct wl_ibss;
 #define WL_SELF_MANAGED_REGDOM
 #endif /* KERNEL >= 4.0 */
 
-#ifdef OEM_ANDROID
 /* mandatory for Android 11 */
 #define WL_ACT_FRAME_MAC_RAND
-#endif
 
 #if defined(WL_6G_BAND) && !defined(WL_DISABLE_SOFTAP_6G)
 /* Unless exlicitly disabled, enable softap 6G when 6G band support is present */
@@ -453,36 +455,23 @@ extern char *dhd_log_dump_get_timestamp(void);
 #endif /* SUPPORT_AP_RADIO_PWRSAVE */
 
 #ifdef BCMWAPI_WPI
-#ifdef OEM_ANDROID
+#undef NL80211_WAPI_VERSION_1
+#define NL80211_WAPI_VERSION_1		0
+
 #ifdef CFG80211_WAPI_BKPORT
-#define IS_WAPI_VER(version) (version == NL80211_WAPI_VERSION_1)
 #undef WLAN_AKM_SUITE_WAPI_PSK
 #define WLAN_AKM_SUITE_WAPI_PSK			0x000FAC13
 #undef WLAN_AKM_SUITE_WAPI_CERT
 #define WLAN_AKM_SUITE_WAPI_CERT		0x000FAC14
 #else
-#undef NL80211_WAPI_VERSION_1
-#define NL80211_WAPI_VERSION_1		0
-
 #undef WLAN_AKM_SUITE_WAPI_PSK
 #define WLAN_AKM_SUITE_WAPI_PSK		0x000FACFE /* WAPI */
 
 #undef WLAN_AKM_SUITE_WAPI_CERT
 #define WLAN_AKM_SUITE_WAPI_CERT	0x000FACFF /* WAPI */
+#endif /* CFG80211_WAPI_BKPORT */
 
 #define IS_WAPI_VER(version) (version == NL80211_WAPI_VERSION_1)
-#endif /* CFG80211_WAPI_BKPORT */
-#else
-#undef WLAN_AKM_SUITE_WAPI_PSK
-#define WLAN_AKM_SUITE_WAPI_PSK         0x000FAC13
-
-#undef WLAN_AKM_SUITE_WAPI_CERT
-#define WLAN_AKM_SUITE_WAPI_CERT        0x000FAC14
-
-#undef NL80211_WAPI_VERSION_1
-#define NL80211_WAPI_VERSION_1			1 << 3
-#define IS_WAPI_VER(version) (version & NL80211_WAPI_VERSION_1)
-#endif /* OEM_ANDROID */
 #endif /* BCMWAPI_WPI */
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 0, 0))
@@ -867,6 +856,10 @@ do {									\
 #define WLAN_AKM_SUITE_FT_8021X			0x000FAC03
 #endif /* WLAN_AKM_SUITE_FT_8021X */
 
+#ifndef WLAN_AKM_SUITE_PSK_SHA256
+#define WLAN_AKM_SUITE_PSK_SHA256			0x000FAC06
+#endif /* WLAN_AKM_SUITE_PSK_SHA256 */
+
 #ifndef WLAN_AKM_SUITE_FT_PSK
 #define WLAN_AKM_SUITE_FT_PSK			0x000FAC04
 #endif /* WLAN_AKM_SUITE_FT_PSK */
@@ -918,6 +911,9 @@ do {									\
 #define WL_SCAN_SUPPRESS_RETRY 3000
 
 #define WL_PM_ENABLE_TIMEOUT 10000
+
+/* max retries for generating non-duplicate macaddr */
+#define WL_RAND_MAC_RETRIES               5u
 
 /* cfg80211 wowlan definitions */
 #define WL_WOWLAN_MAX_PATTERNS			8
@@ -1273,7 +1269,7 @@ struct wl_event_q {
 	u32 id;			/* counter to track events */
 	wl_event_msg_t emsg;
 	u32 datalen;
-	s8 edata[1];
+	s8 edata[BCM_FLEX_ARRAY];
 };
 
 /* security information with currently associated ap */
@@ -1509,6 +1505,13 @@ struct wl_assoc_ielen {
 #define WLC_PMKLIST_V3_SUPPORT(ver) \
 	((ver.wlc_ver_major >= MIN_PMKID_LIST_V3_FW_MAJOR) || \
 	 NEW_PMK_MGR_API_BACK_PORTED(ver))
+
+#define WLC_PMKLIST_V2_API_BACK_PORTED(ver)  \
+	((ver.wlc_ver_major == 4) && (ver.wlc_ver_minor >= 3))
+
+#define WLC_PMKLIST_V2_SUPPORT(ver) \
+	((ver.wlc_ver_major == MIN_PMKID_LIST_V2_FW_MAJOR) || \
+	 WLC_PMKLIST_V2_API_BACK_PORTED(ver))
 
 /* wpa2 pmk list */
 struct wl_pmk_list {
@@ -2156,10 +2159,8 @@ struct bcm_cfg80211 {
 #endif /* WL_HOST_BAND_MGMT */
 	bool scan_suppressed;
 
-#ifdef OEM_ANDROID
 	timer_list_compat_t scan_supp_timer;
 	struct work_struct wlan_work;
-#endif /* OEM_ANDROID */
 
 	struct mutex event_sync;	/* maily for up/down synchronization */
 	bool disable_roam_event;
@@ -2170,13 +2171,8 @@ struct bcm_cfg80211 {
 #endif /* PROP_TXSTATUS_VSDB */
 	u32 recovery_state;
 
-#ifdef OEM_ANDROID
 	struct workqueue_struct *event_workq;   /* workqueue for event */
-#endif /* OEM_ANDROID */
 
-#ifndef OEM_ANDROID
-	bool event_workq_init;
-#endif /* OEM_ANDROID */
 	struct work_struct event_work;		/* work item for event */
 	struct mutex pm_sync;	/* mainly for pm work synchronization */
 
@@ -2270,9 +2266,6 @@ struct bcm_cfg80211 {
 	spinlock_t wps_sync;	/* to protect wps states (and others if needed) */
 #endif /* WL_WPS_SYNC */
 	struct wl_fils_info fils_info;
-#ifdef WL_BAM
-	wl_bad_ap_mngr_t bad_ap_mngr;
-#endif  /* WL_BAM */
 
 	uint8 scanmac_enabled;
 	bool scanmac_config;
@@ -2381,12 +2374,18 @@ struct bcm_cfg80211 {
 	struct delayed_work	remove_iface_work;
 	/* to track the wiphy lock held context for deleting iface */
 	bool wiphy_lock_held;
+	/* Original btc mode - TODO */
+	uint32 prev_btc_mode;
+	struct delayed_work	coex_dis_work;
 #ifdef BCMDBUS
 	bool bus_resuming;
 #endif /* BCMDBUS */
 #ifdef WL_ROAM_WAR
 	struct ether_addr roaming_bssid;
 #endif /* WL_ROAM_WAR */
+#ifdef WL_HOST_ROAM_WAR
+	bool fake_connected;
+#endif /* WL_HOST_ROAM_WAR */
 #if defined(RSSIAVG)
 	wl_rssi_cache_ctrl_t g_rssi_cache_ctrl;
 	wl_rssi_cache_ctrl_t g_connected_rssi_cache_ctrl;
@@ -2761,6 +2760,10 @@ wl_delete_all_netinfo(struct bcm_cfg80211 *cfg)
 		list_del(&_net_info->list);
 		if (_net_info->wdev) {
 			MFREE(cfg->osh, _net_info->wdev, sizeof(struct wireless_dev));
+			if (_net_info->wdev == cfg->wdev) {
+				/* On primary ndev clean up, mark it as null */
+				cfg->wdev = NULL;
+			}
 		}
 		MFREE(cfg->osh, _net_info, sizeof(struct net_info));
 	}
@@ -3380,13 +3383,14 @@ extern s32 wl_cfg80211_increase_p2p_bw(struct net_device *net, char* buf, int le
 #ifdef P2PLISTEN_AP_SAMECHN
 extern s32 wl_cfg80211_set_p2p_resp_ap_chn(struct net_device *net, s32 enable);
 #endif /* P2PLISTEN_AP_SAMECHN */
+#if defined(WL_NEWCFG_PRIVCMD_SUPPORT)
+extern bool wl_cfg80211_is_p2p_net(struct net_device * dev);
+#endif /* WL_NEWCFG_PRIVCMD_SUPPORT) */
 
-#if defined(OEM_ANDROID)
 /* btcoex functions */
 void* wl_cfg80211_btcoex_init(struct net_device *ndev);
 void wl_cfg80211_btcoex_deinit(void);
 void wl_cfg80211_btcoex_kill_handler(void);
-#endif /* defined(OEM_ANDROID) */
 
 extern chanspec_t wl_chspec_from_legacy(chanspec_t legacy_chspec);
 extern chanspec_t wl_chspec_driver_to_host(chanspec_t chanspec);
@@ -3439,7 +3443,7 @@ extern void wl_stop_wait_next_action_frame(struct bcm_cfg80211 *cfg, struct net_
 extern s32 wl_cfg80211_set_band(struct net_device *ndev, int band);
 #endif /* WL_HOST_BAND_MGMT */
 
-#if defined(OEM_ANDROID) && defined(DHCP_SCAN_SUPPRESS)
+#if defined(DHCP_SCAN_SUPPRESS)
 extern int wl_cfg80211_scan_suppress(struct net_device *dev, int suppress);
 #endif /* OEM_ANDROID */
 
@@ -3574,6 +3578,7 @@ extern void wl_cfg80211_del_p2p_wdev(struct net_device *dev);
 
 #ifdef P2P_LISTEN_OFFLOADING
 extern s32 wl_cfg80211_p2plo_deinit(struct bcm_cfg80211 *cfg);
+extern void wl_cfg80211_cancel_p2plo(struct bcm_cfg80211 *cfg);
 #endif /* P2P_LISTEN_OFFLOADING */
 
 /* Function to flush the FW log buffer content */
@@ -3662,10 +3667,6 @@ extern int wl_cfg80211_stop_mkeep_alive(struct net_device *ndev, struct bcm_cfg8
 extern s32 wl_cfg80211_handle_macaddr_change(struct net_device *dev, u8 *macaddr);
 extern int wl_cfg80211_handle_hang_event(struct net_device *ndev,
 	uint16 hang_reason, uint32 memdump_type);
-#ifndef OEM_ANDROID
-extern s32 wl_cfg80211_resume(struct bcm_cfg80211 *cfg);
-extern s32 wl_cfg80211_suspend(struct bcm_cfg80211 *cfg);
-#endif /* !OEM_ANDROID */
 bool wl_cfg80211_is_dpp_frame(void *frame, u32 frame_len);
 const char *get_dpp_pa_ftype(enum wl_dpp_ftype ftype);
 bool wl_cfg80211_is_dpp_gas_action(void *frame, u32 frame_len);
@@ -3719,6 +3720,12 @@ do {	\
 	}	\
 } while (0)
 #endif /* EXT_REGD_INFO */
+
+#define WL_BAND_INIT(band, band_chan_arr) \
+do { \
+	WL_CHANNEL_ARRAY_INIT(band_chan_arr); \
+	band.n_channels = ARRAY_SIZE(band_chan_arr); \
+} while (0)
 
 #define WL_CHANNEL_COPY_FLAG(band_chan_arr)    \
 do {   \
@@ -3919,6 +3926,22 @@ struct wl_cp_coex {
 	int ch_5g;
 };
 #endif /* WL_CP_COEX */
+
+#ifdef DIS_COEX_FOR_P2P_DISC
+extern int32 wl_cfg80211_btc_mode(struct bcm_cfg80211 *cfg, bool on);
+#else
+#define wl_cfg80211_btc_mode(cfg, on) do {} while (0)
+#endif /* DIS_COEX_FOR_P2P_DISC */
+
+#ifdef WL_CFG80211_MONITOR
+extern int wl_cfg80211_set_monitor_channel(struct wiphy *wiphy,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
+	struct net_device *ndev,
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0) */
+	struct cfg80211_chan_def *chandef);
+#endif /* WL_CFG80211_MONITOR */
+extern int wl_cfg80211_set_btcoex_dhcp(struct net_device *dev, dhd_pub_t *dhd, char *command);
+
 #ifdef BCMDBUS
 s32
 __wl_cfg80211_up_resume(dhd_pub_t *dhd);

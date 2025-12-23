@@ -2,7 +2,7 @@
  * Broadcom Dongle Host Driver (DHD),
  * Linux-specific network interface for receive(rx) path
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -21,7 +21,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -88,7 +88,7 @@
 #include <linux/unaligned.h>
 #else
 #include <asm/unaligned.h>
-#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0) */
+#endif /* KERNEL >= 6.12 */
 #include <dhd_linux_priv.h>
 
 #include <epivers.h>
@@ -122,9 +122,6 @@
 #include <dhd_debug.h>
 #if defined(WL_CFG80211)
 #include <wl_cfg80211.h>
-#ifdef WL_BAM
-#include <wl_bam.h>
-#endif	/* WL_BAM */
 #endif	/* WL_CFG80211 */
 #ifdef PNO_SUPPORT
 #include <dhd_pno.h>
@@ -182,9 +179,7 @@
 #include <dhd_wlfc.h>
 #endif
 
-#if defined(OEM_ANDROID)
 #include <wl_android.h>
-#endif
 
 #ifdef CSI_SUPPORT
 #include <dhd_csi.h>
@@ -323,10 +318,8 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 	int i;
 	dhd_if_t *ifp;
 	wl_event_msg_t event;
-#if defined(OEM_ANDROID)
 	int tout_rx = 0;
 	int tout_ctrl = 0;
-#endif /* OEM_ANDROID */
 	void *skbhead = NULL;
 	void *skbprev = NULL;
 	uint16 protocol;
@@ -873,12 +866,10 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 			ret_event = dhd_wl_host_event(dhd, ifidx, pkt_data, len, &event, &data);
 
 			wl_event_to_host_order(&event);
-#if defined(OEM_ANDROID)
 			if (!tout_ctrl)
 				tout_ctrl = DHD_PACKET_TIMEOUT_MS;
-#endif /* OEM_ANDROID */
 
-#if (defined(OEM_ANDROID) && defined(PNO_SUPPORT))
+#if defined(PNO_SUPPORT)
 			if (event_type == WLC_E_PFN_NET_FOUND) {
 				/* enforce custom wake lock to garantee that Kernel not suspended */
 				tout_ctrl = CUSTOM_PNO_EVENT_LOCK_xTIME * DHD_PACKET_TIMEOUT_MS;
@@ -972,7 +963,6 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 				continue;
 			}
 		} else {
-#if defined(OEM_ANDROID)
 			tout_rx = DHD_PACKET_TIMEOUT_MS;
 
 			/* Override rx wakelock timeout to give hostapd enough time
@@ -984,7 +974,6 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 					tout_rx = DHD_HANDSHAKE_TIMEOUT_MS;
 				}
 			}
-#endif /* OEM_ANDROID */
 
 #ifdef PROP_TXSTATUS
 			dhd_wlfc_save_rxpath_ac_time(dhdp, (uint8)PKTPRIO(skb));
@@ -1144,13 +1133,11 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan)
 	if (dhd->rxthread_enabled && skbhead)
 		dhd_sched_rxf(dhdp, skbhead);
 
-#if defined(OEM_ANDROID)
 	DHD_OS_WAKE_LOCK_RX_TIMEOUT_ENABLE(dhdp, tout_rx);
 	DHD_OS_WAKE_LOCK_CTRL_TIMEOUT_ENABLE(dhdp, tout_ctrl);
 
 	/* To immediately notify the host that timeout is enabled */
 	DHD_OS_WAKE_LOCK_TIMEOUT(dhdp);
-#endif /* OEM_ANDROID */
 }
 
 int
@@ -1456,10 +1443,8 @@ dhd_rx_mon_pkt(dhd_pub_t *dhdp, host_rxbuf_cmpl_t* msg, void *pkt, int ifidx)
 
 	dhd->monitor_skb = NULL;
 
-#if defined(OEM_ANDROID)
 	DHD_OS_WAKE_LOCK_RX_TIMEOUT_ENABLE(dhdp, DHD_MONITOR_TIMEOUT_MS);
 	DHD_OS_WAKE_LOCK_TIMEOUT(dhdp);
-#endif /* OEM_ANDROID */
 }
 #endif /* PCIE_FULL_DONGLE */
 #endif /* WL_MONITOR */
@@ -1584,16 +1569,6 @@ int dhd_os_wake_lock_rx_timeout_enable(dhd_pub_t *pub, int val)
 		DHD_WAKE_SPIN_UNLOCK(&dhd->wakelock_spinlock, flags);
 	}
 	return 0;
-}
-
-int net_os_wake_lock_rx_timeout_enable(struct net_device *dev, int val)
-{
-	dhd_info_t *dhd = DHD_DEV_INFO(dev);
-	int ret = 0;
-
-	if (dhd)
-		ret = dhd_os_wake_lock_rx_timeout_enable(&dhd->pub, val);
-	return ret;
 }
 
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM

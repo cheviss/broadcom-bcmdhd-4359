@@ -1,7 +1,7 @@
 /*
  * Packet dump helper functions
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -20,7 +20,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -511,6 +511,10 @@ dhd_dump_pkt(dhd_pub_t *dhdp, int ifidx, uint8 *pktdata, uint32 pktlen,
 	}
 	if (ether_type == ETHER_TYPE_ARP) {
 		if (dhd_check_arp(pktdata, ether_type)) {
+#ifdef ARP_DETECTION
+			if (!tx)
+				wl_ext_arp_receive(dhdp, ifidx);
+#endif /* ARP_DETECTION */
 			dhd_arp_dump(dhdp, ifidx, pktdata, tx, pkthash, pktfate);
 		}
 	}
@@ -665,7 +669,7 @@ dhd_dump_pkt_clear(dhd_pub_t *dhdp)
 	bzero(&pktcnts->dns_cnt, sizeof(pkt_cnt_t));
 }
 
-bool
+static bool
 dhd_dump_pkt_enabled(dhd_pub_t *dhdp)
 {
 	pkt_cnts_log_t *pktcnts;

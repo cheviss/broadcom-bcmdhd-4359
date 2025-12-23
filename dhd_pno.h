@@ -2,7 +2,7 @@
  * Header file of Broadcom Dongle Host Driver (DHD)
  * Prefered Network Offload code and Wi-Fi Location Service(WLS) code.
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -21,7 +21,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -599,6 +599,6 @@ extern int dhd_pno_clean(dhd_pub_t *dhd);
 #endif /* #if defined(NDIS) */
 
 #define FW_MAJOR_VER_PNO_CHSPEC_BACK_PORTED(ver) \
-    ((ver.wlc_ver_major >= 12) && (ver.wlc_ver_minor >= 3))
+	((ver.wlc_ver_major >= 12) && (ver.wlc_ver_minor >= 3))
 
 #endif /* __DHD_PNO_H__ */

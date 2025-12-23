@@ -1,7 +1,7 @@
 /*
  * DHD Protocol Module for CDC and BDC.
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -20,7 +20,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -58,6 +58,7 @@
 #include <dhd_proto.h>
 #include <dhd_bus.h>
 #include <dhd_dbg.h>
+#include <wl_android.h>
 
 #ifdef EXT_STA
 #include <siutils.h>
@@ -70,9 +71,7 @@
 #include <dhd_wlfc.h>
 #endif
 
-#ifdef DHD_HWTSTAMP
 #include <dhd_linux_priv.h>
-#endif /* DHD_HWTSTAMP */
 #ifdef BCMDBUS
 #include <dhd_config.h>
 #endif /* BCMDBUS */
@@ -204,6 +203,14 @@ dhdcdc_query_ioctl(dhd_pub_t *dhd, int ifidx, uint cmd, void *buf, uint len, uin
 			goto done;
 		}
 	}
+#if defined(OOB_GPIO_TSF_INTR) || defined(OOB_TSF_INTR)
+	if (cmd == WLC_GET_VAR && buf) {
+		if (!strcmp((char *)buf, "gettsf")) {
+			dhd->tsf_host_ns = 0;
+			dhd->tsf_intr_state = TSF_INTR_PREPARE;
+		}
+	}
+#endif /* OOB_GPIO_TSF_INTR || OOB_TSF_INTR */
 
 	if (ifidx >= DHD_MAX_IFS) {
 		DHD_ERROR(("%s: IF index %d Invalid for the dongle FW\n",
@@ -727,14 +734,6 @@ dhd_sync_with_dongle(dhd_pub_t *dhd)
 		}
 		memcpy(dhd->mac.octet, mac_addr, ETHER_ADDR_LEN);
 	} else {
-#ifndef OEM_ANDROID
-		/* Get the device MAC address */
-		strcpy(buf, "cur_etheraddr");
-		ret = dhd_wl_ioctl_cmd(dhd, WLC_GET_VAR, buf, sizeof(buf), FALSE, 0);
-		if (ret < 0)
-			goto done;
-		memcpy(dhd->mac.octet, buf, ETHER_ADDR_LEN);
-#endif /* OEM_ANDROID */
 	}
 
 #ifdef DHD_FW_COREDUMP
@@ -756,7 +755,7 @@ dhd_sync_with_dongle(dhd_pub_t *dhd)
 		dhd_conf_reset(dhd);
 		dhd_conf_set_chiprev(dhd, revinfo.chipnum, revinfo.chiprev);
 		dhd_conf_preinit(dhd);
-		dhd_conf_read_config(dhd, dhd->conf_path);
+		dhd_conf_read_config(dhd, dhd->info->conf_path);
 	}
 #endif /* BCMDBUS */
 

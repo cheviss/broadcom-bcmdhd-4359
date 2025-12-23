@@ -1,7 +1,7 @@
 /*
  * BCMSDH Function Driver for the native SDIO/MMC driver in the Linux Kernel
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -20,7 +20,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -42,6 +42,10 @@
 
 #ifndef __BCMSDH_SDMMC_H__
 #define __BCMSDH_SDMMC_H__
+
+#ifdef OOB_INTR_ACTIVE_LOW
+#include <dhd_linux.h>
+#endif /* OOB_INTR_ACTIVE_LOW */
 
 #define sd_err(x)	do { if (sd_msglevel & SDH_ERROR_VAL) printf x; } while (0)
 #define sd_trace(x)	do { if (sd_msglevel & SDH_TRACE_VAL) printf x; } while (0)
@@ -113,6 +117,9 @@ struct sdioh_info {
 #if !defined(OOB_INTR_ONLY)
 	struct mutex claim_host_mutex; // terence 20140926: fix for claim host issue
 #endif
+#ifdef OOB_INTR_ACTIVE_LOW
+	wifi_adapter_info_t *adapter;
+#endif /* OOB_INTR_ACTIVE_LOW */
 };
 
 /************************************************************

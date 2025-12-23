@@ -14,6 +14,13 @@
 #include <wl_escan.h>
 #endif /* WL_ESCAN */
 
+#ifdef ARP_DETECTION
+#include <net/arp.h>
+#include <net/route.h>
+#include <linux/skbuff.h>
+#include <linux/etherdevice.h>
+#endif /* ARP_DETECTION */
+
 #ifdef BTC_WAR
 /* btc_war:
  * -1(don't apply btc)
@@ -77,11 +84,10 @@ extern int disable_proptx;
 #define STA_DISCONNECT_RECONNECT_TIMEOUT	30000
 #define STA_DISCONNECT_RECONNECT_MAX	3
 #define STA_4WAY_TIMEOUT	1000
-#ifdef EAPOL_RESEND_M4
 #define STA_KEY_INSTALL_INTERVAL	50
+#ifdef EAPOL_RESEND_M4
 #define STA_KEY_INSTALL_MAX	(STA_4WAY_TIMEOUT/STA_KEY_INSTALL_INTERVAL)
 #else
-#define STA_KEY_INSTALL_INTERVAL	50
 #define STA_KEY_INSTALL_MAX	3
 #endif
 #define STA_EAPOL_TIMEOUT	100
@@ -92,6 +98,11 @@ extern int disable_proptx;
 #define RXF0OVFL_POLLING_TIMEOUT	1000
 #define RXF0OVFL_THRESHOLD	100
 #endif /* RXF0OVFL_REINIT_WAR */
+#ifdef ARP_DETECTION
+#define ARP_DETECTION_INTERVAL	1000
+#define ARP_DETECTION_START_MS	5000
+#define ARP_DETECTION_TIMEOUT	3000
+#endif /* ARP_DETECTION */
 #define CSA_RESET_CNT_MAX	3
 #define CSA_RESET_INTERVAL_MS	1000
 
@@ -154,12 +165,6 @@ typedef enum ENCMODE {
 	ENC_TKIPAES
 } encmode_t;
 #endif
-
-typedef enum MAPSTA_MODE {
-	MCHAN_APSTA_NOT_ALLOW = 0,	/* force ap to follow sta channel */
-	MCHAN_APSTA_SBSC = 1,		/* force to same channel if ap/sta is in same band, different channel */
-	MCHAN_APSTA_NO_RESTRICT = 2	/* run vsdb always if ap/sta channel is different */
-} mapsta_mode_t;
 
 typedef struct mchan_cap_t {
 	int band_x;
@@ -261,7 +266,7 @@ typedef struct wl_if_info {
 	char ifname[IFNAMSIZ+1];
 	char ssid[DOT11_MAX_SSID_LEN];
 	struct ether_addr bssid;
-	struct wl_chan_info chan_info;
+	struct wl_ext_chan_info chan_info;
 #ifdef ISAM_CONFIG
 	bgnmode_t bgnmode;
 	int hidden;
@@ -330,6 +335,12 @@ typedef struct wl_if_info {
 	timer_list_compat_t reset_ap_timer;
 	uint32 txbcnfrm;
 #endif /* RESET_AP_WAR */
+#ifdef ARP_DETECTION
+	timer_list_compat_t arp_timer;
+	u32 gw_ipaddr; /* Saved gateway for Wlan0 */
+	u32 local_ipaddr;
+	struct osl_timespec arp_rx_ts;
+#endif /* ARP_DETECTION */
 #if defined(WL_EXT_RECONNECT) && defined(WL_CFG80211)
 #ifdef WL_EXT_DISCONNECT_RECONNECT
 	struct osl_timespec sta_disc_conn_ts;
@@ -354,7 +365,9 @@ typedef struct wl_apsta_params {
 	uint acs_tmo;
 #endif /* ACS_MONITOR */
 	bool radar;
+#ifdef WL_PASSIVE_CHAN_UPDATE
 	bool wiphy_update;
+#endif /* WL_PASSIVE_CHAN_UPDATE */
 	apstamode_t apstamode;
 	wait_queue_head_t netif_change_event;
 	struct mutex usr_sync;
@@ -407,7 +420,8 @@ enum wifi_isam_reason {
 	ISAM_RC_EAPOL_RESEND = 6,
 	ISAM_RC_KEY_INSTALL = 7,
 	ISAM_RC_RXF0OVFL_REINIT = 8,
-	ISAM_RC_RESET_ITF = 9
+	ISAM_RC_RESET_ITF = 9,
+	ISAM_RC_ARP_DETECTION = 10
 };
 
 #define wl_get_isam_status(cur_if, stat) \
@@ -450,7 +464,29 @@ wl_get_cur_if(struct net_device *dev)
 	return NULL;
 }
 
-#define WL_PM_ENABLE_TIMEOUT 10000
+static bool
+wl_ext_slave_if(struct wl_if_info *cur_if)
+{
+	if (cur_if->ifmode == ISTA_MODE || cur_if->ifmode == IGC_MODE)
+		return TRUE;
+	else
+		return FALSE;
+}
+
+static bool
+wl_ext_master_if(struct wl_if_info *cur_if)
+{
+	if (cur_if->ifmode == IAP_MODE || cur_if->ifmode == IGO_MODE ||
+			cur_if->ifmode == IMESH_MODE)
+		return TRUE;
+	else
+		return FALSE;
+}
+
+#ifdef WL_PM_ENABLE_TIMEOUT
+#undef WL_PM_ENABLE_TIMEOUT
+#endif
+#define WL_PM_ENABLE_TIMEOUT 10000u
 #if defined(STRICT_GCC_WARNINGS) && defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == \
 	4 && __GNUC_MINOR__ >= 6))
 #define BCM_SET_CONTAINER_OF(entry, ptr, type, member) \
@@ -555,7 +591,7 @@ wl_ext_set_chan_info(struct wl_if_info *cur_if, uint band, uint16 chan)
 	cur_if->chan_info.chan = chan;
 }
 
-static bool
+bool
 wl_ext_associated(struct net_device *dev)
 {
 	struct ether_addr bssid;
@@ -569,8 +605,46 @@ wl_ext_associated(struct net_device *dev)
 	return FALSE;
 }
 
+static void
+wl_phy_rssi_ant(struct net_device *dev, char *mac, char *rssi_buf, int len)
+{
+	struct wl_if_info *cur_if = NULL;
+	char buf[WLC_IOCTL_SMLEN];
+	wl_rssi_ant_t *rssi_ant_p;
+	int ret, bytes_w = 0, i;
+	scb_val_t scb_val;
+
+	cur_if = wl_get_cur_if(dev);
+	if (!cur_if)
+		return;
+
+	memset(buf, 0, sizeof(buf));
+	ret = wldev_iovar_getbuf(dev, "phy_rssi_ant",
+		mac, mac ? ETHER_ADDR_LEN : 0, buf, sizeof(buf), NULL);
+	rssi_ant_p = (wl_rssi_ant_t *)buf;
+	rssi_ant_p->version = dtoh32(rssi_ant_p->version);
+	rssi_ant_p->count = dtoh32(rssi_ant_p->count);
+	if (ret < 0 || rssi_ant_p->count == 0) {
+		if (wl_ext_slave_if(cur_if)) {
+			ret = wldev_ioctl_get(dev, WLC_GET_RSSI, &scb_val, sizeof(scb_val_t));
+			if (ret) {
+				IAPSTA_ERROR(dev->name, "WLC_GET_RSSI err %d\n", ret);
+				return;
+			}
+			rssi_ant_p->count = 1;
+			rssi_ant_p->rssi_ant[0] = dtoh32(scb_val.val);
+		} else {
+			rssi_ant_p->count = 0;
+		}
+	}
+	for (i=0; i<rssi_ant_p->count && rssi_ant_p->rssi_ant[i]; i++) {
+		bytes_w += snprintf(rssi_buf+bytes_w, len-bytes_w,
+			"[%2d]", rssi_ant_p->rssi_ant[i]);
+	}
+}
+
 static u32
-wl_ext_get_chanspec(struct net_device *dev, struct wl_chan_info *chan_info)
+wl_ext_get_chanspec(struct net_device *dev, struct wl_ext_chan_info *chan_info)
 {
 	struct dhd_pub *dhd = dhd_get_pub(dev);
 	u32 chanspec = 0;
@@ -590,7 +664,7 @@ wl_ext_get_chanspec(struct net_device *dev, struct wl_chan_info *chan_info)
 }
 
 static uint16
-wl_ext_get_chan(struct net_device *dev, struct wl_chan_info *chan_info)
+wl_ext_get_chan(struct net_device *dev, struct wl_ext_chan_info *chan_info)
 {
 	uint16 chan = 0, ctl_chan;
 	u32 chanspec = 0;
@@ -607,21 +681,20 @@ wl_ext_get_chan(struct net_device *dev, struct wl_chan_info *chan_info)
 void
 wl_ext_get_chan_str(struct net_device *dev, char *chan_str, int total_len)
 {
-	struct wl_chan_info chan_info;
-	int bytes_written=0;
+	struct wl_ext_chan_info chan_info;
 	u32 chanspec = 0;
 
 	memset(chan_str, 0, total_len);
 	chanspec = wl_ext_get_chanspec(dev, &chan_info);
 	if (chanspec) {
-		bytes_written += snprintf(chan_str+bytes_written, total_len, "%s-%d %sMHz",
+		snprintf(chan_str, total_len, "%s-%d %sMHz",
 			WLCBAND2STR(chan_info.band), chan_info.chan,
 			wf_chspec_to_bw_str(chanspec));
 	}
 }
 
 static chanspec_t
-wl_ext_chan_to_chanspec(struct net_device *dev, struct wl_chan_info *chan_info)
+wl_ext_chan_to_chanspec(struct net_device *dev, struct wl_ext_chan_info *chan_info)
 {
 	struct dhd_pub *dhd = dhd_get_pub(dev);
 	chanspec_band_t chanspec_band;
@@ -705,7 +778,7 @@ static int
 wl_ext_assoclist(struct net_device *dev, char *data, char *command,
 	int total_len)
 {
-	int ret = 0, i, maxassoc = 0, bytes_written = 0;
+	int ret = 0, i, maxassoc = 0, bytes_w = 0;
 	char mac_buf[MAX_NUM_OF_ASSOCLIST *
 		sizeof(struct ether_addr) + sizeof(uint)] = {0};
 	struct maclist *assoc_maclist = (struct maclist *)mac_buf;
@@ -716,11 +789,11 @@ wl_ext_assoclist(struct net_device *dev, char *data, char *command,
 		return 0;
 	maxassoc = dtoh32(assoc_maclist->count);
 	for (i=0; i<maxassoc; i++) {
-		bytes_written += snprintf(command+bytes_written, total_len,
-			"\n#%02d: %pM", i, &assoc_maclist->ea[i]);
+		bytes_w += snprintf(command+bytes_w, total_len-bytes_w,
+			"\n%s#%02d: %pM", DHD_LOG_PREFIXS, i, &assoc_maclist->ea[i]);
 	}
 
-	return bytes_written;
+	return bytes_w;
 }
 
 void
@@ -756,7 +829,7 @@ wl_ext_iapsta_if_2g_enabled(struct net_device *net)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(net);
 	struct wl_if_info *tmp_if;
-	struct wl_chan_info chan_info;
+	struct wl_ext_chan_info chan_info;
 	bool enabled = FALSE;
 	uint16 cur_chan;
 	int i;
@@ -781,7 +854,7 @@ wl_ext_btc_config(struct net_device *dev, bool enable)
 	struct dhd_pub *dhd = dhd_get_pub(dev);
 	bool enab = FALSE;
 
-	if (dhd->conf->chip == BCM43752_CHIP_ID) {
+	if (dhd->conf->chip == BCM4356_CHIP_ID || dhd->conf->chip == BCM43752_CHIP_ID) {
 		IAPSTA_INFO(dev->name, "btc_war=%d, enable=%d\n", btc_war, enable);
 		if (btc_war >= 0) {
 			if (enable && btc_war > 0) {
@@ -809,10 +882,8 @@ wl_ext_connect_timeout(unsigned long data)
 {
 	struct net_device *dev = (struct net_device *)data;
 	struct wl_if_info *cur_if;
-#if defined(WL_EXT_RECONNECT) && defined(WL_CFG80211)
 	struct bcm_cfg80211 *cfg = wl_get_cfg(dev);
 	u8 *curbssid = NULL;
-#endif /* WL_CFG80211 */
 
 	if (!dev) {
 		IAPSTA_ERROR("wlan", "dev is not ready\n");
@@ -825,10 +896,10 @@ wl_ext_connect_timeout(unsigned long data)
 
 #if defined(WL_EXT_RECONNECT) && defined(WL_CFG80211)
 	cur_if->assoc_info.reassoc = 0;
+#endif /* WL_EXT_RECONNECT && WL_CFG80211 */
 	curbssid = wl_read_prof(cfg, dev, WL_PROF_BSSID);
 	if (curbssid)
 		(void)memcpy_s(&cur_if->bssid, ETH_ALEN, curbssid, ETH_ALEN);
-#endif /* WL_EXT_RECONNECT && WL_CFG80211 */
 	IAPSTA_ERROR(dev->name, "timer expired\n");
 	wl_ext_send_event_msg(dev, WLC_E_SET_SSID, WLC_E_STATUS_NO_NETWORKS, WLC_E_STATUS_SUCCESS);
 }
@@ -1217,7 +1288,7 @@ wl_mesh_update_mesh_info(struct wl_apsta_params *apsta_params,
 		bool sae = FALSE;
 		memset(&peer_mesh_info, 0, sizeof(struct wl_mesh_params));
 		wl_ext_ioctl(mesh_if->dev, WLC_GET_SSID, &cur_ssid, sizeof(cur_ssid), 0);
-		wl_ext_get_sec(mesh_if->dev, mesh_if->ifmode, sec, sizeof(sec), FALSE);
+		wl_ext_get_sec(mesh_if->dev, sec, sizeof(sec), FALSE);
 		if (strnicmp(sec, "sae/sae", strlen("sae/sae")) == 0)
 			sae = TRUE;
 		cur_chan = wl_ext_get_chan(mesh_if->dev, &mesh_if->chan_info);
@@ -1468,27 +1539,8 @@ wl_ext_isam_peer_path(struct net_device *dev, char *command, int total_len)
 #endif /* WLMESH */
 
 static bool
-wl_ext_slave_if(struct wl_if_info *cur_if)
-{
-	if (cur_if->ifmode == ISTA_MODE || cur_if->ifmode == IGC_MODE)
-		return TRUE;
-	else
-		return FALSE;
-}
-
-static bool
-wl_ext_master_if(struct wl_if_info *cur_if)
-{
-	if (cur_if->ifmode == IAP_MODE || cur_if->ifmode == IGO_MODE ||
-			cur_if->ifmode == IMESH_MODE)
-		return TRUE;
-	else
-		return FALSE;
-}
-
-static bool
-wl_ext_mcc_chan(struct wl_if_info *cur_if, struct wl_chan_info *cur_chan_info,
-	struct wl_chan_info *tgt_chan_info)
+wl_ext_mcc_chan(struct wl_if_info *cur_if, struct wl_ext_chan_info *cur_chan_info,
+	struct wl_ext_chan_info *tgt_chan_info)
 {
 	uint band_x, band_y;
 	int i;
@@ -1505,8 +1557,8 @@ wl_ext_mcc_chan(struct wl_if_info *cur_if, struct wl_chan_info *cur_chan_info,
 }
 
 static bool
-wl_ext_same_chan(struct wl_chan_info *cur_chan_info,
-	struct wl_chan_info *tgt_chan_info)
+wl_ext_same_chan(struct wl_ext_chan_info *cur_chan_info,
+	struct wl_ext_chan_info *tgt_chan_info)
 {
 	if (cur_chan_info->band == tgt_chan_info->band &&
 			cur_chan_info->chan == tgt_chan_info->chan) {
@@ -1526,12 +1578,30 @@ wl_ext_rsdb_band(uint band_x, uint band_y)
 }
 
 static uint16
-wl_ext_get_same_band_chan(struct wl_if_info *cur_if, bool nodfs, bool same_chan)
+wl_ext_same_band_chan_info(struct wl_ext_chan_info *cur_chan_info,
+	struct wl_ext_chan_info *tgt_chan_info, bool same_chan)
+{
+	uint16 chan = 0;
+
+	if (tgt_chan_info->chan) {
+		if (cur_chan_info->band == tgt_chan_info->band &&
+				cur_chan_info->chan == tgt_chan_info->chan) {
+			chan = tgt_chan_info->chan;
+		}
+		else if (!same_chan && cur_chan_info->band == tgt_chan_info->band) {
+			chan = tgt_chan_info->chan;
+		}
+	}
+
+	return chan;
+}
+
+static uint16
+wl_ext_get_same_band_chan(struct wl_if_info *cur_if, bool same_chan)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 	struct wl_if_info *tmp_if;
-	struct wl_chan_info chan_info;
-	uint32 chanspec = 0;
+	struct wl_ext_chan_info chan_info;
 	wl_prio_t max_prio;
 	uint16 chan = 0;
 	int i;
@@ -1542,23 +1612,12 @@ wl_ext_get_same_band_chan(struct wl_if_info *cur_if, bool nodfs, bool same_chan)
 		tmp_if = &apsta_params->if_info[i];
 		if (cur_if != tmp_if && wl_get_isam_status(tmp_if, IF_READY) &&
 				tmp_if->prio > max_prio) {
-			memset(&chan_info, 0, sizeof(struct wl_chan_info));
+			memset(&chan_info, 0, sizeof(struct wl_ext_chan_info));
 			wl_ext_get_chan(tmp_if->dev, &chan_info);
-			if (chan_info.chan) {
-				chanspec = wf_create_chspec_from_primary(chan_info.chan,
-					WL_CHANSPEC_BW_20, wl_ext_wlcband_to_chanspec_band(chan_info.band));
-				if (wl_ext_dfs_chan(chanspec) && nodfs)
-					continue;
-				if (cur_if->chan_info.band == chan_info.band &&
-						cur_if->chan_info.chan == chan_info.chan) {
-					chan = chan_info.chan;
-					max_prio = tmp_if->prio;
-				}
-				else if (!same_chan && cur_if->chan_info.band == chan_info.band) {
-					chan = chan_info.chan;
-					max_prio = tmp_if->prio;
-				}
-			}
+			chan = wl_ext_same_band_chan_info(&cur_if->chan_info,
+				&chan_info, same_chan);
+			if (chan)
+				max_prio = tmp_if->prio;
 		}
 	}
 
@@ -1618,7 +1677,7 @@ static bool
 wl_ext_if_up(struct wl_if_info *cur_if, bool force_enable, int wait_up)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info *chan_info = &cur_if->chan_info;
+	struct wl_ext_chan_info *chan_info = &cur_if->chan_info;
 	s8 iovar_buf[WLC_IOCTL_SMLEN];
 	struct {
 		s32 cfg;
@@ -1640,7 +1699,7 @@ wl_ext_if_up(struct wl_if_info *cur_if, bool force_enable, int wait_up)
 
 	if (wl_ext_dfs_chan(chanspec)) {
 		if (!apsta_params->radar && !force_enable &&
-				!wl_ext_get_same_band_chan(cur_if, FALSE, TRUE)) {
+				!wl_ext_get_same_band_chan(cur_if, TRUE)) {
 			WL_MSG(cur_if->ifname, "skip DFS channel %s-%d\n",
 				WLCBAND2STR(chan_info->band), chan_info->chan);
 			return FALSE;
@@ -1699,18 +1758,18 @@ wl_ext_rsdb_core_conflict(struct wl_if_info *cur_if)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 	struct wl_if_info *tmp_if;
-	struct wl_chan_info cur_chan_info, *tgt_chan_info, tmp_chan_info;
+	struct wl_ext_chan_info cur_chan_info, *tgt_chan_info, tmp_chan_info;
 	int i;
 
 	if (apsta_params->rsdb) {
 		tgt_chan_info = &cur_if->chan_info;
-		memset(&cur_chan_info, 0, sizeof(struct wl_chan_info));
+		memset(&cur_chan_info, 0, sizeof(struct wl_ext_chan_info));
 		wl_ext_get_chan(cur_if->dev, &cur_chan_info);
 		for (i=0; i<MAX_IF_NUM; i++) {
 			tmp_if = &apsta_params->if_info[i];
 			if (tmp_if != cur_if && wl_get_isam_status(tmp_if, IF_READY) &&
 					tmp_if->prio > cur_if->prio) {
-				memset(&tmp_chan_info, 0, sizeof(struct wl_chan_info));
+				memset(&tmp_chan_info, 0, sizeof(struct wl_ext_chan_info));
 				wl_ext_get_chan(tmp_if->dev, &tmp_chan_info);
 				if (!tmp_chan_info.chan)
 					continue;
@@ -1755,12 +1814,12 @@ wl_ext_trigger_csa(struct wl_if_info *cur_if)
 		}
 		else if ((cur_if->chan_info.band == WLC_BAND_6G) &&
 				!(wpa_auth & WPA3_AUTH_SAE_PSK)) {
-			wl_ext_get_sec(cur_if->dev, cur_if->ifmode, sec, sizeof(sec), TRUE);
+			wl_ext_get_sec(cur_if->dev, sec, sizeof(sec), TRUE);
 			WL_MSG(cur_if->ifname, "skip %s-%d for non-WPA3 sec=%-20s\n",
 				WLCBAND2STR(cur_if->chan_info.band), cur_if->chan_info.chan, sec);
 		} else {
 			memset(&csa_arg, 0, sizeof(csa_arg));
-			csa_arg.mode = 1;
+			csa_arg.mode = DOT11_CSA_MODE_ADVISORY;
 			csa_arg.count = 3;
 			csa_arg.frame_type = CSA_UNICAST_ACTION_FRAME;
 			csa_arg.chspec = wl_ext_chan_to_chanspec(cur_if->dev, &cur_if->chan_info);
@@ -1812,7 +1871,7 @@ wl_ext_trigger_csa(struct wl_if_info *cur_if)
 }
 
 static bool
-wl_ext_passive(struct net_device *net, struct wl_chan_info *tgt_chan_info)
+wl_ext_passive(struct net_device *net, struct wl_ext_chan_info *tgt_chan_info)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(net);
 	uint32 chanspec = 0;
@@ -1834,7 +1893,7 @@ static bool
 wl_ext_move_chan(struct wl_if_info *cur_if, struct wl_if_info *tgt_if, bool reverse)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info cur_chan_info, tgt_chan_info;
+	struct wl_ext_chan_info cur_chan_info, tgt_chan_info;
 	bool mcc = FALSE, scc = FALSE, move_chan = FALSE, enabled = FALSE;
 	struct wl_if_info *tmp_if = NULL;
 
@@ -1845,13 +1904,13 @@ wl_ext_move_chan(struct wl_if_info *cur_if, struct wl_if_info *tgt_if, bool reve
 		tmp_if = cur_if;
 		cur_if = tgt_if;
 		tgt_if = tmp_if;
-		memset(&cur_chan_info, 0, sizeof(struct wl_chan_info));
+		memset(&cur_chan_info, 0, sizeof(struct wl_ext_chan_info));
 		if (wl_ext_get_chan(cur_if->dev, &cur_chan_info))
 			enabled = TRUE;
-		memcpy(&tgt_chan_info, &tgt_if->chan_info, sizeof(struct wl_chan_info));
+		memcpy(&tgt_chan_info, &tgt_if->chan_info, sizeof(struct wl_ext_chan_info));
 	} else {
-		memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_chan_info));
-		memset(&tgt_chan_info, 0, sizeof(struct wl_chan_info));
+		memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_ext_chan_info));
+		memset(&tgt_chan_info, 0, sizeof(struct wl_ext_chan_info));
 		if (wl_ext_get_chan(tgt_if->dev, &tgt_chan_info))
 			enabled = TRUE;
 	}
@@ -1883,7 +1942,7 @@ wl_ext_move_cur_6g_channel(struct wl_if_info *cur_if,
 	struct wl_if_info *tgt_if)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info cur_chan_info, tgt_chan_info;
+	struct wl_ext_chan_info cur_chan_info, tgt_chan_info;
 	int ret = 0, mapsta_mode = MCHAN_APSTA_NOT_ALLOW;
 	uint16 new_chan = 0;
 	bool move_chan = TRUE;
@@ -1893,15 +1952,15 @@ wl_ext_move_cur_6g_channel(struct wl_if_info *cur_if,
 	*/
 
 	if (cur_if->chan_info.band != WLC_BAND_6G && wl_ext_master_if(cur_if)) {
-		memset(&tgt_chan_info, 0, sizeof(struct wl_chan_info));
+		memset(&tgt_chan_info, 0, sizeof(struct wl_ext_chan_info));
 		wl_ext_get_chan(tgt_if->dev, &tgt_chan_info);
 		if (tgt_chan_info.band == WLC_BAND_6G) {
 			if (apsta_params->rsdb) {
-				memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_chan_info));
+				memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_ext_chan_info));
 				wl_ext_set_chan_info(cur_if, WLC_BAND_2G, 6);
 				/* We need to check if it is configured to mcc between 2g and 6g before moving to 2g */
 				if (wl_ext_mcc_chan(cur_if, &cur_if->chan_info, &tgt_chan_info)) {
-					new_chan = wl_ext_get_same_band_chan(cur_if, FALSE, FALSE);
+					new_chan = wl_ext_get_same_band_chan(cur_if, FALSE);
 					if (new_chan)
 						cur_if->chan_info.chan = new_chan;
 					IAPSTA_INFO(tgt_if->ifname, "move %s-%d => %s-%d\n",
@@ -1937,7 +1996,7 @@ wl_ext_move_other_6g_channel(struct wl_if_info *cur_if,
 	struct wl_if_info *tgt_if)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info tgt_chan_info;
+	struct wl_ext_chan_info tgt_chan_info;
 	int ret = 0, mapsta_mode = MCHAN_APSTA_NOT_ALLOW;
 	int wpa_auth = 0;
 	uint16 new_chan = 0;
@@ -1946,7 +2005,7 @@ wl_ext_move_other_6g_channel(struct wl_if_info *cur_if,
 	/* We should avoid AP mode moving to 6g channel if it is not configured to WPA3 only mode. */
 
 	if (cur_if->chan_info.band == WLC_BAND_6G && wl_ext_master_if(tgt_if)) {
-		memset(&tgt_chan_info, 0, sizeof(struct wl_chan_info));
+		memset(&tgt_chan_info, 0, sizeof(struct wl_ext_chan_info));
 		wl_ext_get_chan(tgt_if->dev, &tgt_chan_info);
 		wl_ext_iovar_getint(tgt_if->dev, "wpa_auth", &wpa_auth);
 		if (wpa_auth != WPA3_AUTH_SAE_PSK) {
@@ -1960,7 +2019,7 @@ wl_ext_move_other_6g_channel(struct wl_if_info *cur_if,
 					 * moving to 2g
 					 */
 					if (wl_ext_mcc_chan(tgt_if, &tgt_if->chan_info, &cur_if->chan_info)) {
-						new_chan = wl_ext_get_same_band_chan(tgt_if, FALSE, FALSE);
+						new_chan = wl_ext_get_same_band_chan(tgt_if, FALSE);
 						if (new_chan)
 							tgt_if->chan_info.chan = new_chan;
 						IAPSTA_INFO(tgt_if->ifname, "move %s-%d => %s-%d\n",
@@ -1981,7 +2040,7 @@ wl_ext_move_other_6g_channel(struct wl_if_info *cur_if,
 					IAPSTA_INFO(tgt_if->dev->name, "mapsta_mode=%d, ret=%d\n",
 						mapsta_mode, ret);
 				else {
-					memcpy(&tgt_if->chan_info, &tgt_chan_info, sizeof(struct wl_chan_info));
+					memcpy(&tgt_if->chan_info, &tgt_chan_info, sizeof(struct wl_ext_chan_info));
 					move_chan = FALSE;
 					IAPSTA_INFO(tgt_if->ifname, "keep on %s-%d\n",
 						WLCBAND2STR(tgt_chan_info.band), tgt_chan_info.chan);
@@ -2000,7 +2059,7 @@ wl_ext_move_passive_channel(struct wl_if_info *cur_if)
 #ifdef NOT_USED
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 #endif
-	struct wl_chan_info *cur_chan_info = &cur_if->chan_info;
+	struct wl_ext_chan_info *cur_chan_info = &cur_if->chan_info;
 	uint cur_band = cur_chan_info->band;
 	uint16 cur_chan = cur_chan_info->chan, new_chan = 0;
 	uint16 chan_2g = 0, chan_5g = 0, chan_6g = 0;
@@ -2019,7 +2078,7 @@ wl_ext_move_passive_channel(struct wl_if_info *cur_if)
 			return;
 		}
 
-		new_chan = wl_ext_get_same_band_chan(cur_if, FALSE, FALSE);
+		new_chan = wl_ext_get_same_band_chan(cur_if, FALSE);
 #ifdef NOT_USED
 		if (!new_chan) {
 			mutex_unlock(&apsta_params->in4way_sync);
@@ -2044,7 +2103,7 @@ wl_ext_move_cur_channel(struct wl_if_info *cur_if)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 	struct wl_if_info *tmp_if, *tgt_if = NULL;
-	struct wl_chan_info tgt_chan_info, cur_chan_info;
+	struct wl_ext_chan_info tgt_chan_info, cur_chan_info;
 	wl_prio_t max_prio;
 	int i;
 
@@ -2066,7 +2125,7 @@ wl_ext_move_cur_channel(struct wl_if_info *cur_if)
 	}
 
 	if (tgt_if) {
-		memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_chan_info));
+		memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_ext_chan_info));
 #ifdef AVOID_MASTER_6G
 		if (!wl_ext_move_cur_6g_channel(cur_if, tgt_if)) {
 			WL_MSG(cur_if->ifname, "keep on %s-%d\n",
@@ -2080,7 +2139,7 @@ wl_ext_move_cur_channel(struct wl_if_info *cur_if)
 		} else
 #endif /* AVOID_MASTER_6G */
 		{
-			memset(&tgt_chan_info, 0, sizeof(struct wl_chan_info));
+			memset(&tgt_chan_info, 0, sizeof(struct wl_ext_chan_info));
 			wl_ext_get_chan(tgt_if->dev, &tgt_chan_info);
 			WL_MSG(cur_if->ifname, "cur_chan=%s-%d => [%s] tgt_chan=%s-%d\n",
 				WLCBAND2STR(cur_chan_info.band), cur_chan_info.chan,
@@ -2100,7 +2159,7 @@ wl_ext_move_other_channel(struct wl_if_info *cur_if)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 	struct wl_if_info *tmp_if, *tgt_if = NULL;
-	struct wl_chan_info cur_chan_info, tgt_chan_info, tmp_chan_info;
+	struct wl_ext_chan_info cur_chan_info, tgt_chan_info, tmp_chan_info;
 	wl_prio_t max_prio = 0, cur_prio;
 	int i;
 
@@ -2128,8 +2187,8 @@ wl_ext_move_other_channel(struct wl_if_info *cur_if)
 			tmp_if = &apsta_params->if_info[i];
 			if (tgt_if != tmp_if && wl_get_isam_status(tmp_if, IF_READY) &&
 					tmp_if->prio > max_prio) {
-				memset(&tmp_chan_info, 0, sizeof(struct wl_chan_info));
-				memset(&tgt_chan_info, 0, sizeof(struct wl_chan_info));
+				memset(&tmp_chan_info, 0, sizeof(struct wl_ext_chan_info));
+				memset(&tgt_chan_info, 0, sizeof(struct wl_ext_chan_info));
 				if (wl_ext_get_chan(tgt_if->dev, &tgt_chan_info) &&
 						wl_ext_get_chan(tmp_if->dev, &tmp_chan_info) &&
 						wl_ext_same_chan(&tgt_chan_info, &tmp_chan_info)) {
@@ -2152,7 +2211,7 @@ wl_ext_move_other_channel(struct wl_if_info *cur_if)
 	}
 
 	if (tgt_if) {
-		memset(&tgt_chan_info, 0, sizeof(struct wl_chan_info));
+		memset(&tgt_chan_info, 0, sizeof(struct wl_ext_chan_info));
 		wl_ext_get_chan(tgt_if->dev, &tgt_chan_info);
 #ifdef AVOID_MASTER_6G
 		if (!wl_ext_move_other_6g_channel(cur_if, tgt_if)) {
@@ -2190,7 +2249,7 @@ wl_ext_move_other_channel(struct wl_if_info *cur_if)
 }
 
 bool
-wl_ext_iapsta_other_if_enabled(struct net_device *net)
+wl_ext_iapsta_other_if_associated(struct net_device *net)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(net);
 	struct wl_if_info *tmp_if;
@@ -2201,6 +2260,28 @@ wl_ext_iapsta_other_if_enabled(struct net_device *net)
 		tmp_if = &apsta_params->if_info[i];
 		if (tmp_if && wl_get_isam_status(tmp_if, IF_READY)) {
 			if (wl_ext_associated(tmp_if->dev)) {
+				enabled = TRUE;
+				break;
+			}
+		}
+	}
+
+	return enabled;
+}
+
+bool
+wl_ext_iapsta_other_if_enabled(struct net_device *net)
+{
+	struct wl_apsta_params *apsta_params = wl_get_apsta_params(net);
+	struct wl_if_info *tmp_if;
+	bool enabled = FALSE;
+	int i;
+
+	for (i=0; i<MAX_IF_NUM; i++) {
+		tmp_if = &apsta_params->if_info[i];
+		if (tmp_if && wl_get_isam_status(tmp_if, IF_READY)) {
+			if ((wl_ext_slave_if(tmp_if) && wl_get_isam_status(tmp_if, STA_CONNECTED)) ||
+					(wl_ext_master_if(tmp_if) && wl_get_isam_status(tmp_if, AP_CREATED))) {
 				enabled = TRUE;
 				break;
 			}
@@ -2331,7 +2412,7 @@ wl_ext_update_wlfc_maxcount(struct dhd_pub *dhd)
 {
 	struct wl_apsta_params *apsta_params = dhd->iapsta_params;
 	struct wl_if_info *tmp_if;
-	struct wl_chan_info chan_info;
+	struct wl_ext_chan_info chan_info;
 	bool band_5g = FALSE;
 	int i, ret;
 
@@ -2341,7 +2422,7 @@ wl_ext_update_wlfc_maxcount(struct dhd_pub *dhd)
 	for (i=0; i<MAX_IF_NUM; i++) {
 		tmp_if = &apsta_params->if_info[i];
 		if (tmp_if->dev) {
-			memset(&chan_info, 0, sizeof(struct wl_chan_info));
+			memset(&chan_info, 0, sizeof(struct wl_ext_chan_info));
 			wl_ext_get_chan(tmp_if->dev, &chan_info);
 			if (chan_info.band == WLC_BAND_5G || chan_info.band == WLC_BAND_6G) {
 				tmp_if->transit_maxcount = dhd->conf->proptx_maxcnt_5g;
@@ -2381,11 +2462,11 @@ wl_ext_update_wlfc_maxcount(struct dhd_pub *dhd)
 #ifdef WL_CFG80211
 struct wl_if_info *
 wl_ext_max_prio_enabled_if(struct wl_apsta_params *apsta_params,
-	struct wl_chan_info *chan_info)
+	struct wl_ext_chan_info *chan_info)
 {
 	wl_prio_t max_prio = 0;
 	struct wl_if_info *cur_if = NULL, *tmp_if = NULL;
-	struct wl_chan_info cur_chan_info;
+	struct wl_ext_chan_info cur_chan_info;
 	int i;
 
 	for (i=0; i<MAX_IF_NUM; i++) {
@@ -2393,7 +2474,7 @@ wl_ext_max_prio_enabled_if(struct wl_apsta_params *apsta_params,
 		if (tmp_if && cur_if != tmp_if && wl_get_isam_status(tmp_if, IF_READY) &&
 				tmp_if->prio > max_prio) {
 			if (wl_ext_get_chanspec(tmp_if->dev, &cur_chan_info)) {
-				memcpy(chan_info, &cur_chan_info, sizeof(struct wl_chan_info));
+				memcpy(chan_info, &cur_chan_info, sizeof(struct wl_ext_chan_info));
 				cur_if = tmp_if;
 				max_prio = tmp_if->prio;
 			}
@@ -2407,9 +2488,9 @@ static void
 wl_ext_reset_master(struct wl_if_info *cur_if)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info cur_chan_info;
+	struct wl_ext_chan_info cur_chan_info;
 
-	memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_chan_info));
+	memcpy(&cur_chan_info, &cur_if->chan_info, sizeof(struct wl_ext_chan_info));
 	wl_ext_move_cur_channel(cur_if);
 	if (cur_if->chan_info.chan &&
 			!wl_ext_same_chan(&cur_chan_info, &cur_if->chan_info)) {
@@ -2453,14 +2534,14 @@ wl_ext_sync_interface(struct net_device *dev)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(dev);
 	struct wl_if_info *cur_if = NULL;
-	struct wl_chan_info tgt_chan_info;
+	struct wl_ext_chan_info tgt_chan_info;
 
-	memset(&tgt_chan_info, 0, sizeof(struct wl_chan_info));
+	memset(&tgt_chan_info, 0, sizeof(struct wl_ext_chan_info));
 	cur_if = wl_ext_max_prio_enabled_if(apsta_params, &tgt_chan_info);
 	if (!cur_if)
 		return;
 
-	memcpy(&cur_if->chan_info, &tgt_chan_info, sizeof(struct wl_chan_info));
+	memcpy(&cur_if->chan_info, &tgt_chan_info, sizeof(struct wl_ext_chan_info));
 	if (wl_ext_slave_if(cur_if)) {
 		wl_ext_move_other_channel(cur_if);
 	} else if (wl_ext_master_if(cur_if)) {
@@ -2550,7 +2631,7 @@ wl_ext_iapsta_update_channel(struct net_device *dev, u32 chanspec)
 
 	cur_if = wl_get_cur_if(dev);
 	if (cur_if) {
-		struct wl_chan_info *chan_info = &cur_if->chan_info;
+		struct wl_ext_chan_info *chan_info = &cur_if->chan_info;
 		mutex_lock(&apsta_params->usr_sync);
 		wl_ext_isam_status(cur_if->dev, NULL, 0);
 		wl_ext_set_chan_info(cur_if, CHSPEC2WLC_BAND(chanspec),
@@ -2606,32 +2687,32 @@ wl_ext_iftype_to_ifmode(struct net_device *net, int wl_iftype, ifmode_t *ifmode)
 	return BCME_OK;
 }
 
-static int
-wl_ext_mchan_dump(struct wl_if_info *cur_if, char *command, int total_len)
+static void
+wl_ext_mchan_dump(struct wl_if_info *cur_if)
 {
-	char *dump_buf = NULL;
-	int dump_len = WL_DUMP_BUF_LEN, dump_written = 0;
-	int i;
+	char scc_str[64], mcc_str[64];
+	int scc_len = 0, mcc_len = 0, i;
 
-	if (command || android_msg_level & ANDROID_INFO_LEVEL) {
-		if (command) {
-			dump_buf = command;
-			dump_len = total_len;
-		} else {
-			dump_buf = g_ioctl_buf;
-			memset(dump_buf, 0, dump_len);
-		}
+	if (android_msg_level & ANDROID_INFO_LEVEL) {
+		memset(scc_str, 0, sizeof(scc_str));
+		memset(mcc_str, 0, sizeof(mcc_str));
 		for (i=0; i<MCHAN_CAP_NUM; i++) {
-			dump_written += snprintf(dump_buf+dump_written, dump_len,
-				"[%s-%s] %s ",
-				WLCBAND2STR(cur_if->mchan_cap[i].band_x),
-				WLCBAND2STR(cur_if->mchan_cap[i].band_y),
-				cur_if->mchan_cap[i].mcc ? "MCC" : "SCC");
+			if (cur_if->mchan_cap[i].mcc)
+				mcc_len += snprintf(mcc_str+mcc_len, sizeof(mcc_str)-mcc_len,
+					"[%s-%s]",
+					WLCBAND2STR(cur_if->mchan_cap[i].band_x),
+					WLCBAND2STR(cur_if->mchan_cap[i].band_y));
+			else
+				scc_len += snprintf(scc_str+scc_len, sizeof(scc_str)-scc_len,
+					"[%s-%s]",
+					WLCBAND2STR(cur_if->mchan_cap[i].band_x),
+					WLCBAND2STR(cur_if->mchan_cap[i].band_y));
 		}
-		IAPSTA_INFO(cur_if->dev->name, "%s\n", dump_buf);
+		if (scc_len)
+			IAPSTA_INFO(cur_if->ifname, "SCC: %s\n", scc_str);
+		if (mcc_len)
+			IAPSTA_INFO(cur_if->ifname, "MCC: %s\n", mcc_str);
 	}
-
-	return dump_written;
 }
 
 static void
@@ -2640,7 +2721,9 @@ wl_ext_init_mchan_mode(struct wl_if_info *cur_if)
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 	struct dhd_pub *dhd = dhd_get_pub(cur_if->dev);
 
-	if (cur_if->ifmode == ISTA_MODE || cur_if->ifmode == IGC_MODE) {
+	if (apsta_params->vsdb) {
+		cur_if->mchan_mode = MCHAN_MCC;
+	} else if (cur_if->ifmode == ISTA_MODE || cur_if->ifmode == IGC_MODE) {
 		cur_if->mchan_mode = MCHAN_MCC;
 	} else if (cur_if->ifmode == IAP_MODE) {
 		cur_if->mchan_mode = MCHAN_SCC;
@@ -2665,8 +2748,89 @@ wl_ext_init_mchan_mode(struct wl_if_info *cur_if)
 		memcpy(cur_if->mchan_cap, mchan_rsdb_map, sizeof(mchan_rsdb_map));
 
 	WL_MSG(cur_if->dev->name, "%s\n", MCHANMODE2STR(cur_if->mchan_mode));
-	wl_ext_mchan_dump(cur_if, NULL, 0);
+	wl_ext_mchan_dump(cur_if);
 }
+
+#if defined(SET_XPS_CPUS) || defined(SET_RPS_CPUS)
+static void
+wl_ext_xps(struct net_device *dev, char *data, char *ifmode, bool xps)
+{
+	char *pch, *pick_tmp, *buf = NULL;
+	int len;
+
+	IAPSTA_TRACE(dev->name, "data=%s\n", data);
+
+	if (!data)
+		return;
+
+	len = strlen(data);
+	buf = kmalloc(len+1, GFP_KERNEL);
+	strcpy(buf, data);
+	pick_tmp = buf;
+
+	pch = bcmstrstr(pick_tmp, ifmode); // pick ifmode
+	if (!pch)
+		goto exit;
+	pch = bcmstrtok(&pch, ", ", 0);
+	if (!pch) {
+		goto exit;
+	}
+	pch += strlen(ifmode);
+	IAPSTA_INFO(dev->name, "%s = %s\n", xps ? "xps" : "rps", pch);
+	if (xps)
+		custom_xps_map_set(dev, pch, strlen(pch));
+	else
+		custom_rps_map_set(dev, pch, strlen(pch));
+exit:
+	if (buf)
+		kfree(buf);
+	return;
+}
+
+/* config.txt:
+  * xps_cpus=sta=1, ap=3, gc=5, go=7
+  * rps_cpus=sta=2, ap=4, gc=6, go=8
+  * cmd:
+  * cat /sys/class/net/wlan0/queues/tx-0/xps_cpus
+  * cat /sys/class/net/wlan0/queues/rx-0/rps_cpus
+ */
+void
+wl_ext_iapsta_set_xps(struct wl_if_info *cur_if)
+{
+	struct dhd_pub *dhd = dhd_get_pub(cur_if->dev);
+#if defined(SET_XPS_CPUS)
+	char *xps_cpus = dhd->conf->xps_cpus;
+#endif /* SET_XPS_CPUS  */
+#if defined(SET_RPS_CPUS)
+	char *rps_cpus = dhd->conf->rps_cpus;
+#endif /* SET_RPS_CPUS  */
+
+	IAPSTA_TRACE(cur_if->dev->name, "Enter\n");
+
+#if defined(SET_XPS_CPUS)
+	if (cur_if && wl_get_isam_status(cur_if, IF_READY)) {
+		if (cur_if->ifmode == ISTA_MODE)
+			wl_ext_xps(cur_if->dev, xps_cpus, "sta=", TRUE);
+		else if (cur_if->ifmode == IAP_MODE)
+			wl_ext_xps(cur_if->dev, xps_cpus, "ap=", TRUE);
+		else if (cur_if->ifmode == IGC_MODE)
+			wl_ext_xps(cur_if->dev, xps_cpus, "gc=", TRUE);
+		else if (cur_if->ifmode == IGO_MODE)
+			wl_ext_xps(cur_if->dev, xps_cpus, "go=", TRUE);
+#endif /* SET_XPS_CPUS  */
+#if defined(SET_RPS_CPUS)
+		if (cur_if->ifmode == ISTA_MODE)
+			wl_ext_xps(cur_if->dev, rps_cpus, "sta=", FALSE);
+		else if (cur_if->ifmode == IAP_MODE)
+			wl_ext_xps(cur_if->dev, rps_cpus, "ap=", FALSE);
+		else if (cur_if->ifmode == IGC_MODE)
+			wl_ext_xps(cur_if->dev, rps_cpus, "gc=", FALSE);
+		else if (cur_if->ifmode == IGO_MODE)
+			wl_ext_xps(cur_if->dev, rps_cpus, "go=", FALSE);
+#endif /* SET_RPS_CPUS  */
+	}
+}
+#endif /* SET_XPS_CPUS ||SET_RPS_CPUS  */
 
 void
 wl_ext_iapsta_update_iftype(struct net_device *net, int wl_iftype)
@@ -2678,7 +2842,8 @@ wl_ext_iapsta_update_iftype(struct net_device *net, int wl_iftype)
 
 	cur_if = wl_get_cur_if(net);
 	if (cur_if) {
-		IAPSTA_TRACE(net->name, "ifidx=%d, wl_iftype=%d\n", cur_if->ifidx, wl_iftype);
+		IAPSTA_INFO(net->name, "ifidx=%d(%s)\n",
+			cur_if->ifidx, wl_iftype_to_str(wl_iftype));
 		if (wl_iftype == WL_IF_TYPE_STA) {
 			cur_if->ifmode = ISTA_MODE;
 			cur_if->prio = PRIO_STA;
@@ -2704,6 +2869,9 @@ wl_ext_iapsta_update_iftype(struct net_device *net, int wl_iftype)
 			wl_ext_iovar_setint(cur_if->dev, "assoc_retry_max", 3);
 		}
 		wl_ext_init_mchan_mode(cur_if);
+#if defined(SET_XPS_CPUS) || defined(SET_RPS_CPUS)
+		wl_ext_iapsta_set_xps(cur_if);
+#endif /* SET_XPS_CPUS ||SET_RPS_CPUS  */
 	}
 }
 
@@ -2792,7 +2960,6 @@ wl_ext_reconnect_timeout(unsigned long data)
 static bool
 wl_ext_disc_recon_retry(struct wl_if_info *cur_if)
 {
-	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 	int sta_disc_recon_cnt = cur_if->sta_disc_recon_cnt;
 	struct osl_timespec *sta_disc_conn_ts = &cur_if->sta_disc_conn_ts;
 	struct osl_timespec cur_ts;
@@ -2830,8 +2997,7 @@ static void
 wl_ext_update_assoc_info(struct net_device *dev, bool reassoc)
 {
 #ifndef WL_REASSOC_BCAST
-	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info chan_info;
+	struct wl_ext_chan_info chan_info;
 #endif
 	struct bcm_cfg80211 *cfg = wl_get_cfg(dev);
 	wlcfg_assoc_info_t *assoc_info;
@@ -2869,7 +3035,7 @@ static int
 wl_ext_connect_retry(struct net_device *dev, wl_event_msg_t *e)
 {
 	struct dhd_pub *dhd = dhd_get_pub(dev);
-	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
+	struct wl_apsta_params *apsta_params = wl_get_apsta_params(dev);
 	struct wl_if_info *cur_if;
 	struct bcm_cfg80211 *cfg = wl_get_cfg(dev);
 	struct osl_timespec cur_ts, *sta_conn_ts;
@@ -3462,7 +3628,7 @@ wl_ext_light_scan_prep(struct net_device *dev, void *scan_params, bool scan_v2)
 
 static uint16
 wl_ext_max_tput_chan(struct wl_apsta_params *apsta_params,
-	struct wl_chan_info *chan_info)
+	struct wl_ext_chan_info *chan_info)
 {
 	struct wl_if_info *tmp_if, *max_tput_if = NULL;
 	int32 tput_sum = 0;
@@ -3471,7 +3637,7 @@ wl_ext_max_tput_chan(struct wl_apsta_params *apsta_params,
 	for (i=0; i<MAX_IF_NUM; i++) {
 		tmp_if = &apsta_params->if_info[i];
 		if (tmp_if->dev && (tmp_if->tput_info.tput_tx + tmp_if->tput_info.tput_rx) > tput_sum) {
-			memset(chan_info, 0, sizeof(struct wl_chan_info));
+			memset(chan_info, 0, sizeof(struct wl_ext_chan_info));
 			wl_ext_get_chan(tmp_if->dev, chan_info);
 			if (chan_info->chan) {
 				max_tput_if = tmp_if;
@@ -3490,7 +3656,7 @@ wl_ext_max_tput_chan(struct wl_apsta_params *apsta_params,
 
 uint16
 wl_ext_scan_suppress(struct net_device *dev, void *scan_params, bool scan_v2,
-	struct wl_chan_info *chan_info)
+	struct wl_ext_chan_info *chan_info)
 {
 	struct dhd_pub *dhd = dhd_get_pub(dev);
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(dev);
@@ -3499,7 +3665,7 @@ wl_ext_scan_suppress(struct net_device *dev, void *scan_params, bool scan_v2,
 	if (!(conf->scan_intput & (SCAN_CURCHAN_INTPUT|SCAN_LIGHT_INTPUT)))
 		return 0;
 
-	memset(chan_info, 0, sizeof(struct wl_chan_info));
+	memset(chan_info, 0, sizeof(struct wl_ext_chan_info));
 	if (apsta_params->tput_sum >= conf->scan_tput_thresh) {
 		IAPSTA_INFO(dev->name, "tput %dMbps >= %dMbps (busy cnt/thresh %d/%d)\n",
 			apsta_params->tput_sum, conf->scan_tput_thresh,
@@ -3962,6 +4128,8 @@ wl_ext_in4way_sync_sta(struct wl_if_info *cur_if, uint action,
 				wl_ext_btc_config(cur_if->dev, TRUE);
 #endif /* BTC_WAR */
 			} else {
+				wl_ext_update_conn_state(dhd, cur_if->ifidx, CONN_STATE_CONNECTED);
+				wl_timer_mod(dhd, &cur_if->connect_timer, 0);
 #ifdef WL_CFG80211
 				wl_ext_sync_interface(dev);
 #endif /* WL_CFG80211 */
@@ -4273,16 +4441,25 @@ wl_ext_update_extsae_4way(struct net_device *dev,
 		wl_ext_update_conn_state(dhd, cur_if->ifidx, conn_state);
 		if (dump_msg_level & DUMP_EAPOL_VAL) {
 			if (tx) {
-				WL_MSG(dev->name, "WPA3 SAE M%d [TX] : (%pM) -> (%pM), status=%s\n",
-					conn_state-CONN_STATE_AUTH_SAE_M1+1, mgmt->sa, mgmt->da, sae_type);
+				printf("[%s] WPA3_AUTH SAE M%d [TX] : (%pM) -> (%pM), status=%s\n",
+					dev->name, conn_state-CONN_STATE_AUTH_SAE_M1+1,
+					mgmt->sa, mgmt->da, sae_type);
 			} else {
-				WL_MSG(dev->name, "WPA3 SAE M%d [RX] : (%pM) <- (%pM), status=%s\n",
-					conn_state-CONN_STATE_AUTH_SAE_M1+1, mgmt->da, mgmt->sa, sae_type);
+				printf("[%s] WPA3_AUTH SAE M%d [RX] : (%pM) <- (%pM), status=%s\n",
+					dev->name, conn_state-CONN_STATE_AUTH_SAE_M1+1,
+					mgmt->da, mgmt->sa, sae_type);
 			}
 		}
 	} else {
-		IAPSTA_ERROR(dev->name, "Unknown auth_alg=%d or auth_seq=%d\n",
-			auth_alg, auth_seq);
+		if (tx) {
+			IAPSTA_ERROR(dev->name,
+				"AUTH [TX] : (%pM) -> (%pM), alg/seq/status = %d/%d/%d\n",
+				mgmt->sa, mgmt->da, auth_alg, auth_seq, status_code);
+		} else {
+			IAPSTA_ERROR(dev->name,
+				"AUTH [RX] : (%pM) <- (%pM), alg/seq/status = %d/%d/%d\n",
+				mgmt->da, mgmt->sa, auth_alg, auth_seq, status_code);
+		}
 	}
 
 	return;
@@ -4313,7 +4490,7 @@ wl_ext_in4way_sync_wext(struct net_device *dev, uint action,
 		} else if (status == WL_EXT_STATUS_CONNECTING) {
 			wl_ext_add_remove_pm_enable_work(dev, TRUE);
 		}
-		ret = wl_ext_in4way_sync_sta(dhd, cur_if, 0, status, NULL);
+		ret = wl_ext_in4way_sync_sta(cur_if, 0, status, NULL);
 	}
 	mutex_unlock(&apsta_params->in4way_sync);
 #endif
@@ -4507,47 +4684,14 @@ exit:
 }
 
 static void
-wl_phy_rssi_ant(struct net_device *dev, struct ether_addr *mac,
-	char *rssi_buf, int len)
+wl_tput_dump(struct net_device *dev, wl_tput_info_t *tput_info)
 {
-	struct wl_if_info *cur_if = NULL;
-	char buf[WLC_IOCTL_SMLEN];
-	wl_rssi_ant_t *rssi_ant_p;
-	int ret, bytes_written = 0, i;
-	scb_val_t scb_val;
+	struct wl_apsta_params *apsta_params = wl_get_apsta_params(dev);
 
-	cur_if = wl_get_cur_if(dev);
-	if (!cur_if)
+	if (!(android_msg_level & ANDROID_TPUT_LEVEL))
 		return;
 
-	memset(buf, 0, sizeof(buf));
-	ret = wldev_iovar_getbuf(dev, "phy_rssi_ant",
-		mac, mac ? ETHER_ADDR_LEN : 0, buf, sizeof(buf), NULL);
-	rssi_ant_p = (wl_rssi_ant_t *)buf;
-	rssi_ant_p->version = dtoh32(rssi_ant_p->version);
-	rssi_ant_p->count = dtoh32(rssi_ant_p->count);
-	if (ret < 0 || rssi_ant_p->count == 0) {
-		if (wl_ext_slave_if(cur_if)) {
-			wldev_ioctl(dev, WLC_GET_RSSI, &scb_val, sizeof(scb_val_t), 0);
-			rssi_ant_p->count = 1;
-			rssi_ant_p->rssi_ant[0] = dtoh32(scb_val.val);
-		} else {
-			rssi_ant_p->count = 0;
-		}
-	}
-	for (i=0; i<rssi_ant_p->count && rssi_ant_p->rssi_ant[i]; i++) {
-		bytes_written += snprintf(rssi_buf+bytes_written, len,
-			"[%2d]", rssi_ant_p->rssi_ant[i]);
-	}
-}
-
-static void
-wl_tput_dump(struct wl_if_info *cur_if)
-{
-	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	wl_tput_info_t *tput_info = &cur_if->tput_info;
-
-	WL_MSG(cur_if->dev->name,
+	WL_MSG(dev->name,
 		"tx=%3d.%d%d%d Mbps, rx=%3d.%d%d%d Mbps, tput_sum=%3d.%d%d%d Mbps\n",
 		tput_info->tput_tx, (tput_info->tput_tx_kb/100)%10,
 		(tput_info->tput_tx_kb/10)%10, (tput_info->tput_tx_kb)%10,
@@ -4558,41 +4702,60 @@ wl_tput_dump(struct wl_if_info *cur_if)
 }
 
 static void
-wl_sta_info_dump(struct net_device *dev, struct ether_addr *mac)
+wl_rate_dump(struct net_device *dev, char *mac)
 {
 	void *buf = g_ioctl_buf;
 	sta_info_v4_t *sta = NULL;
-	char rssi_buf[16];
-	int ret;
+	char chan_str[64], rssi_str[16], tx_rate_str[16], rx_rate_str[16];
 	s32 rate = 0;
+	int i, bytes_w = 0, ret = BCME_ERROR;
+	bool alive = TRUE;
 
-	memset(rssi_buf, 0, sizeof(rssi_buf));
-	wl_phy_rssi_ant(dev, mac, rssi_buf, sizeof(rssi_buf));
-	ret = wldev_iovar_getbuf(dev, "sta_info", (const void*)mac,
-		ETHER_ADDR_LEN, buf, WLC_IOCTL_MEDLEN, NULL);
-	if (ret == 0) {
-		sta = (sta_info_v4_t *)buf;
-	}
-	if (sta == NULL || (sta->ver != WL_STA_VER_4 && sta->ver != WL_STA_VER_5 &&
-			sta->ver != WL_STA_VER_6)) {
-		wldev_ioctl_get(dev, WLC_GET_RATE, &rate, sizeof(rate));
-		rate = dtoh32(rate);
-		WL_MSG(dev->name,
-			"mac=%pM, rssi=%s, tx_rate:%4d%2s\n",
-			mac, rssi_buf, rate/2, (rate & 1) ? ".5" : "");
-	} else {
-		if (dtoh32(sta->rx_rate) != -1) {
-			WL_MSG(dev->name,
-				"mac=%pM, rssi=%s, tx_rate:%4d.%d, rx_rate:%4d.%d\n",
-				mac, rssi_buf,
-				dtoh32(sta->tx_rate)/1000, ((dtoh32(sta->tx_rate)/100)%10),
-				dtoh32(sta->rx_rate)/1000, ((dtoh32(sta->rx_rate)/100)%10));
+	memset(rssi_str, 0, sizeof(rssi_str));
+	if (alive) {
+		ret = wldev_iovar_getbuf(dev, "sta_info", mac, ETHER_ADDR_LEN,
+			buf, WLC_IOCTL_MEDLEN, NULL);
+		if (ret == BCME_OK) {
+			sta = (sta_info_v4_t *)buf;
+			if (!IS_STA_INFO_VER(sta))
+				sta = NULL;
+		}
+		if (sta) {
+			memset(tx_rate_str, 0, sizeof(tx_rate_str));
+			if (dtoh32(sta->tx_rate) == -1)
+				snprintf(tx_rate_str, sizeof(tx_rate_str), "-1");
+			else
+				snprintf(tx_rate_str, sizeof(tx_rate_str), "%4d.%d",
+					dtoh32(sta->tx_rate)/1000, ((dtoh32(sta->tx_rate)/100)%10));
+			memset(rx_rate_str, 0, sizeof(rx_rate_str));
+			if (dtoh32(sta->rx_rate) == -1)
+				snprintf(rx_rate_str, sizeof(rx_rate_str), "-1");
+			else
+				snprintf(rx_rate_str, sizeof(rx_rate_str), "%4d.%d",
+					dtoh32(sta->rx_rate)/1000, ((dtoh32(sta->rx_rate)/100)%10));
+			for (i = 0; i < WL_RSSI_ANT_MAX; i++) {
+				if (dtoh32(sta->rssi[i])) {
+					bytes_w += snprintf(rssi_str+bytes_w, sizeof(rssi_str)-bytes_w,
+						"[%2d]", dtoh32(sta->rssi[i]));
+				}
+			}
 		} else {
-			WL_MSG(dev->name,
-				"mac=%pM, rssi=%s, tx_rate:%4d.%d, rx_rate:%4d\n",
-				mac, rssi_buf,
-				dtoh32(sta->tx_rate)/1000, ((dtoh32(sta->tx_rate)/100)%10),
-				dtoh32(sta->rx_rate));
+			wl_phy_rssi_ant(dev, mac, rssi_str, sizeof(rssi_str));
+		}
+	}
+
+	{
+		wl_ext_get_chan_str(dev, chan_str, sizeof(chan_str));
+		if (sta) {
+			WL_MSG(dev->name, "mac=%pM, chan=%s, rssi=%s, tx_rate:%s, rx_rate:%s\n",
+				mac, chan_str, rssi_str, tx_rate_str, rx_rate_str);
+		} else {
+			ret = wl_ext_ioctl(dev, WLC_GET_RATE, &rate, sizeof(rate), FALSE);
+			if (!ret) {
+				rate = dtoh32(rate);
+				WL_MSG(dev->name, "mac=%pM, chan=%s, rssi=%s, tx_rate:%4d%2s\n",
+					mac, chan_str, rssi_str, rate/2, (rate & 1) ? ".5" : "");
+			}
 		}
 	}
 }
@@ -4617,7 +4780,7 @@ wl_swdiv_dump(struct wl_if_info *cur_if)
 	if (ret != 0 || swdiv_en == 0)
 		return;
 
-	wldev_ioctl(cur_if->dev, WLC_GET_BSSID, &bssid, sizeof(bssid), 0);
+	ret = wldev_ioctl(cur_if->dev, WLC_GET_BSSID, &bssid, sizeof(bssid), 0);
 	if (ret == BCME_NOTASSOCIATED || !memcmp(&ether_null, &bssid, ETHER_ADDR_LEN))
 		return;
 
@@ -4627,7 +4790,7 @@ wl_swdiv_dump(struct wl_if_info *cur_if)
 		return;
 
 	memset(rssi_buf, 0, sizeof(rssi_buf));
-	wl_phy_rssi_ant(cur_if->dev, &bssid, rssi_buf, sizeof(rssi_buf));
+	wl_phy_rssi_ant(cur_if->dev, (char *)&bssid, rssi_buf, sizeof(rssi_buf));
 
 	if (wlc_ver_major(cur_if->dev) <= 5) {
 		cnt_v1 = (struct wlc_swdiv_stats_v1 *)buf;
@@ -4645,29 +4808,46 @@ wl_swdiv_dump(struct wl_if_info *cur_if)
 	}
 }
 
-static void
-wl_cur_if_tput_dump(struct wl_if_info *cur_if)
-{
 #ifdef WLDWDS
+static void
+wl_dwds_tput_dump(struct wl_if_info *cur_if)
+{
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
 	struct wl_dwds_info *dwds_if;
-#endif /* WLDWDS */
-	struct ether_addr bssid;
-	int ret = 0;
+	int i;
 
 	if (!(android_msg_level & ANDROID_TPUT_LEVEL))
 		return;
 
-	wl_tput_dump(cur_if);
+	if (cur_if->ifmode == IAP_MODE) {
+		for (i=0; i<MAX_DWDS_IF_NUM; i++) {
+			dwds_if = &apsta_params->dwds_info[i];
+			if (dwds_if->dev && cur_if->bssidx == dwds_if->bssidx) {
+				wl_tput_dump(dwds_if->dev, &dwds_if->tput_info);
+			}
+		}
+	}
+}
+#endif /* WLDWDS */
+
+static void
+wl_sta_info_dump(struct wl_if_info *cur_if)
+{
+	struct ether_addr bssid;
+	int ret = 0;
+	int i;
+
+	if (!(android_msg_level & ANDROID_TPUT_LEVEL))
+		return;
 
 	if (wl_ext_slave_if(cur_if)) {
-		wldev_ioctl(cur_if->dev, WLC_GET_BSSID, &bssid, sizeof(bssid), 0);
+		ret = wldev_ioctl(cur_if->dev, WLC_GET_BSSID, &bssid, sizeof(bssid), 0);
 		if (ret != BCME_NOTASSOCIATED && memcmp(&ether_null, &bssid, ETHER_ADDR_LEN)) {
-			wl_sta_info_dump(cur_if->dev, &bssid);
+			wl_rate_dump(cur_if->dev, (char *)&bssid);
 		}
 	}
 	else if (cur_if->ifmode == IAP_MODE || cur_if->ifmode == IGO_MODE) {
-		int i, maxassoc = 0;
+		int maxassoc = 0;
 		char mac_buf[MAX_NUM_OF_ASSOCLIST *
 			sizeof(struct ether_addr) + sizeof(uint)] = {0};
 		struct maclist *assoc_maclist = (struct maclist *)mac_buf;
@@ -4678,16 +4858,8 @@ wl_cur_if_tput_dump(struct wl_if_info *cur_if)
 			goto exit;
 		maxassoc = dtoh32(assoc_maclist->count);
 		for (i=0; i<maxassoc; i++) {
-			wl_sta_info_dump(cur_if->dev, &assoc_maclist->ea[i]);
+			wl_rate_dump(cur_if->dev, (char *)&assoc_maclist->ea[i]);
 		}
-#ifdef WLDWDS
-		for (i=0; i<MAX_DWDS_IF_NUM; i++) {
-			dwds_if = &apsta_params->dwds_info[i];
-			if (dwds_if->dev && cur_if->bssidx == dwds_if->bssidx) {
-				wl_tput_dump(dwds_if);
-			}
-		}
-#endif /* WLDWDS */
 	}
 
 exit:
@@ -4695,13 +4867,12 @@ exit:
 }
 
 static void
-wl_tput_monitor(struct wl_if_info *cur_if)
+wl_tput_monitor(struct net_device *dev, int ifidx, wl_tput_info_t *tput_info)
 {
-	struct dhd_pub *dhd = dhd_get_pub(cur_if->dev);
-	wl_tput_info_t *tput_info = &cur_if->tput_info;
+	struct dhd_pub *dhd = dhd_get_pub(dev);
 	dhd_if_t *ifp = NULL;
 
-	ifp = dhd_get_ifp(dhd, cur_if->ifidx);
+	ifp = dhd_get_ifp(dhd, ifidx);
 	if (!ifp)
 		return;
 
@@ -4761,13 +4932,13 @@ wl_tput_monitor_handler(struct wl_if_info *cur_if,
 			tmp_if = &apsta_params->if_info[i];
 			if (tmp_if->dev && wl_ext_slave_if(tmp_if) &&
 					wl_get_isam_status(tmp_if, STA_CONNECTED)) {
-				wl_tput_monitor(tmp_if);
+				wl_tput_monitor(tmp_if->dev, tmp_if->ifidx, &tmp_if->tput_info);
 				monitor_if[i] = TRUE;
 			}
 			else if (tmp_if->dev &&
 					(tmp_if->ifmode == IAP_MODE || tmp_if->ifmode == IGO_MODE) &&
 					wl_ext_assoclist_num(tmp_if->dev)) {
-				wl_tput_monitor(tmp_if);
+				wl_tput_monitor(tmp_if->dev, tmp_if->ifidx, &tmp_if->tput_info);
 				monitor_if[i] = TRUE;
 			}
 			if (monitor_if[i] == TRUE) {
@@ -4780,7 +4951,7 @@ wl_tput_monitor_handler(struct wl_if_info *cur_if,
 		for (i=0; i<MAX_DWDS_IF_NUM; i++) {
 			dwds_if = &apsta_params->dwds_info[i];
 			if (dwds_if->dev) {
-				wl_tput_monitor(dwds_if);
+				wl_tput_monitor(dwds_if->dev, dwds_if->ifidx, &dwds_if->tput_info);
 				tput_info = &dwds_if->tput_info;
 				tput_sum += (tput_info->tput_tx + tput_info->tput_rx);
 				tput_sum_kb += (tput_info->tput_tx_kb + tput_info->tput_rx_kb);
@@ -4792,9 +4963,18 @@ wl_tput_monitor_handler(struct wl_if_info *cur_if,
 		for (i=0; i<MAX_IF_NUM; i++) {
 			if (monitor_if[i]) {
 				tmp_if = &apsta_params->if_info[i];
-				wl_cur_if_tput_dump(tmp_if);
-				wl_swdiv_dump(tmp_if);
+				wl_tput_dump(tmp_if->dev, &tmp_if->tput_info);
+#ifdef WLDWDS
+				wl_dwds_tput_dump(tmp_if);
+#endif /* WLDWDS */
 				monitor = TRUE;
+			}
+		}
+		for (i=0; i<MAX_IF_NUM; i++) {
+			if (monitor_if[i]) {
+				tmp_if = &apsta_params->if_info[i];
+				wl_sta_info_dump(tmp_if);
+				wl_swdiv_dump(tmp_if);
 			}
 		}
 		if (monitor) {
@@ -4819,7 +4999,7 @@ wl_tput_monitor_handler(struct wl_if_info *cur_if,
 		if (etype == WLC_E_LINK) {
 			if (flags & WLC_EVENT_MSG_LINK) {
 				wl_timer_mod(dhd, &apsta_params->monitor_timer, timeout);
-			} else if (!wl_ext_iapsta_other_if_enabled(cur_if->dev)) {
+			} else if (!wl_ext_iapsta_other_if_associated(cur_if->dev)) {
 				wl_timer_mod(dhd, &apsta_params->monitor_timer, 0);
 			}
 		}
@@ -4832,7 +5012,7 @@ wl_tput_monitor_handler(struct wl_if_info *cur_if,
 		} else if ((etype == WLC_E_LINK && reason == WLC_E_LINK_BSSCFG_DIS) ||
 				(etype == WLC_E_LINK && status == WLC_E_STATUS_SUCCESS &&
 				reason == WLC_E_REASON_DEAUTH)) {
-			if (!wl_ext_iapsta_other_if_enabled(cur_if->dev)) {
+			if (!wl_ext_iapsta_other_if_associated(cur_if->dev)) {
 				wl_timer_mod(dhd, &apsta_params->monitor_timer, 0);
 			}
 		} else if ((etype == WLC_E_ASSOC_IND || etype == WLC_E_REASSOC_IND) &&
@@ -4896,12 +5076,12 @@ static void
 wl_ext_acs(struct wl_if_info *cur_if)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info chan_info;
+	struct wl_ext_chan_info chan_info;
 	struct wl_escan_info *escan = cur_if->escan;
 
 	if (apsta_params->acs & ACS_DRV_BIT) {
 		mutex_lock(&apsta_params->usr_sync);
-		memset(&chan_info, 0, sizeof(struct wl_chan_info));
+		memset(&chan_info, 0, sizeof(struct wl_ext_chan_info));
 		wl_ext_get_chan(cur_if->dev, &chan_info);
 		if (chan_info.chan) {
 			if (chan_info.band == WLC_BAND_5G && escan->best_5g_ch)
@@ -5056,20 +5236,22 @@ wl_ext_restart_ap_handler(struct wl_if_info *cur_if,
 {
 	struct dhd_pub *dhd = dhd_get_pub(cur_if->dev);
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(cur_if->dev);
-	struct wl_chan_info chan_info;
+	struct wl_ext_chan_info chan_info;
 	uint32 etype = ntoh32(e->event_type);
 	uint32 reason = ntoh32(e->reason);
+	uint16 cur_chan;
 
 	if (etype == WLC_E_RESERVED && reason == ISAM_RC_AP_RESTART) {
 		if (!wl_get_isam_status(cur_if, AP_CREATED)) {
-			memset(&chan_info, 0, sizeof(struct wl_chan_info));
 			mutex_lock(&apsta_params->usr_sync);
-			wl_ext_get_chan(cur_if->dev, &chan_info);
-			if (wl_ext_associated(cur_if->dev) &&
+			memset(&chan_info, 0, sizeof(struct wl_ext_chan_info));
+			cur_chan = wl_ext_get_chan(cur_if->dev, &chan_info);
+			if (!wl_ext_associated(cur_if->dev) ||
 					wl_ext_passive(cur_if->dev, &chan_info)) {
 				WL_MSG(cur_if->ifname, "restart AP\n");
 				wl_ext_if_down(cur_if);
-				wl_ext_set_chan_info(cur_if, chan_info.band, chan_info.chan);
+				if (cur_chan)
+					wl_ext_set_chan_info(cur_if, chan_info.band, chan_info.chan);
 				wl_ext_move_cur_channel(cur_if);
 				wl_ext_move_other_channel(cur_if);
 				wl_ext_if_up(cur_if, TRUE, 500);
@@ -5312,7 +5494,7 @@ wl_ext_rxf0ovfl_reinit_handler(struct wl_if_info *cur_if,
 	uint16 flags =  ntoh16(e->flags);
 	uint32 rxbeaconmbss, rxbeaconmbss_diff = 0, rxf0ovfl, rxf0ovfl_diff = 0;
 	int ret = 0;
-	bool reinit = FALSE;
+	bool reinit = FALSE, updated = TRUE;
 
 	if (!(dhd->conf->war & FW_REINIT_RXF0OVFL)) {
 		return;
@@ -5334,31 +5516,38 @@ wl_ext_rxf0ovfl_reinit_handler(struct wl_if_info *cur_if,
 	}
 	else if ((etype == WLC_E_RESERVED) && (reason == ISAM_RC_RXF0OVFL_REINIT) &&
 			(wl_ext_iapsta_other_if_enabled(cur_if->dev))) {
-		rxbeaconmbss = apsta_params->rxbeaconmbss;
-		rxf0ovfl = apsta_params->rxf0ovfl;
-		ret = wl_ext_counters_update(cur_if, ISAM_RC_RXF0OVFL_REINIT);
-		if (ret)
-			goto done;
-		rxf0ovfl_diff = apsta_params->rxf0ovfl - rxf0ovfl;
-		rxbeaconmbss_diff = apsta_params->rxbeaconmbss - rxbeaconmbss;
-		if (rxf0ovfl_diff > 0) {
-			IAPSTA_INFO(cur_if->ifname,
-				"rxf0ovfl diff = %d, rxbeaconmbss diff = %d\n",
-				rxf0ovfl_diff, rxbeaconmbss_diff);
-		}
-		if (wl_ext_if_enabled(apsta_params, ISTA_MODE)) {
-			if (rxbeaconmbss_diff < 5 && rxf0ovfl_diff > RXF0OVFL_THRESHOLD)
-				reinit = TRUE;
-		}
+		if (apsta_params->tput_sum >= 1 || apsta_params->tput_sum_kb >= 1) {
+			if (apsta_params->rxf0ovfl)
+				updated = TRUE;
+			rxbeaconmbss = apsta_params->rxbeaconmbss;
+			rxf0ovfl = apsta_params->rxf0ovfl;
+			ret = wl_ext_counters_update(cur_if, ISAM_RC_RXF0OVFL_REINIT);
+			if (ret)
+				goto done;
+			rxf0ovfl_diff = apsta_params->rxf0ovfl - rxf0ovfl;
+			rxbeaconmbss_diff = apsta_params->rxbeaconmbss - rxbeaconmbss;
+			if (rxf0ovfl_diff > 0) {
+				IAPSTA_INFO(cur_if->ifname,
+					"rxf0ovfl diff = %d, rxbeaconmbss diff = %d\n",
+					rxf0ovfl_diff, rxbeaconmbss_diff);
+			}
+			if (wl_ext_if_enabled(apsta_params, ISTA_MODE)) {
+				if (rxbeaconmbss_diff < 5 && rxf0ovfl_diff > RXF0OVFL_THRESHOLD)
+					reinit = TRUE;
+			}
 #if 0
-		if (wl_ext_if_enabled(apsta_params, IAP_MODE)) {
-			if (rxf0ovfl_diff > RXF0OVFL_THRESHOLD)
-				reinit = TRUE;
-		}
+			if (wl_ext_if_enabled(apsta_params, IAP_MODE)) {
+				if (rxf0ovfl_diff > RXF0OVFL_THRESHOLD)
+					reinit = TRUE;
+			}
 #endif
-		if (reinit) {
-			WL_MSG(cur_if->ifname, "wl reinit\n");
-			wl_ext_ioctl(cur_if->dev, WLC_INIT, NULL, 0, 1);
+			if (reinit && updated) {
+				WL_MSG(cur_if->ifname, "wl reinit\n");
+				wl_ext_ioctl(cur_if->dev, WLC_INIT, NULL, 0, 1);
+			}
+		}
+		else {
+			apsta_params->rxf0ovfl = 0;
 		}
 done:
 		wl_timer_mod(dhd, &apsta_params->rxf0ovfl_timer, RXF0OVFL_POLLING_TIMEOUT);
@@ -5367,6 +5556,274 @@ done:
 	return;
 }
 #endif /* RXF0OVFL_REINIT_WAR */
+
+#ifdef ARP_DETECTION
+int
+wl_ext_arp_receive(dhd_pub_t *dhd, int ifidx)
+{
+	struct wl_apsta_params *apsta_params = dhd->iapsta_params;
+	struct wl_if_info *cur_if = NULL;
+
+	if (!(dhd->conf->war & ARP_DETECTION_WAR)) {
+		return 0;
+	}
+
+	if (ifidx < MAX_IF_NUM) {
+		cur_if = &apsta_params->if_info[ifidx];
+		if (cur_if->dev && (cur_if->ifmode == ISTA_MODE) &&
+				wl_get_isam_status(cur_if, STA_CONNECTED)) {
+			IAPSTA_TRACE(cur_if->ifname, "Enter\n");
+			osl_do_gettimeofday(&cur_if->arp_rx_ts);
+		}
+	}
+
+	return 0;
+}
+
+void
+wl_ext_trigger_arp(struct net_device *dev)
+{
+	struct dhd_pub *dhd = dhd_get_pub(dev);
+	struct wl_if_info *cur_if = NULL;
+
+	if (!(dhd->conf->war & ARP_DETECTION_WAR)) {
+		return;
+	}
+
+	cur_if = wl_get_cur_if(dev);
+	if (!cur_if)
+		return;
+
+	if ((cur_if->ifmode == ISTA_MODE) && wl_get_isam_status(cur_if, STA_CONNECTED)) {
+		IAPSTA_INFO(dev->name, "Enter\n");
+		cur_if->gw_ipaddr = 0;
+		wl_timer_mod(dhd, &cur_if->arp_timer, ARP_DETECTION_INTERVAL);
+	}
+}
+
+static void
+wl_ext_arp_detection_timeout(unsigned long data)
+{
+	struct net_device *dev = (struct net_device *)data;
+	struct dhd_pub *dhd;
+	wl_event_msg_t msg;
+
+	if (!dev) {
+		IAPSTA_ERROR("wlan", "dev is not ready\n");
+		return;
+	}
+
+	dhd = dhd_get_pub(dev);
+
+	bzero(&msg, sizeof(wl_event_msg_t));
+	IAPSTA_TRACE(dev->name, "timer expired\n");
+
+	msg.ifidx = dhd_net2idx(dhd->info, dev);
+	msg.event_type = hton32(WLC_E_RESERVED);
+	msg.reason = hton32(ISAM_RC_ARP_DETECTION);
+	wl_ext_event_send(dhd->event_params, &msg, NULL);
+}
+
+static void
+wl_ext_update_default_gateway_ip(struct wl_if_info *cur_if)
+{
+	struct net_device *dev = cur_if->dev;
+	struct rtable *rt;
+	struct flowi4 fl4;
+
+	if (dev->flags & IFF_UP) {
+		memset(&fl4, 0, sizeof(fl4));
+		/* fill ARP structure */
+		fl4.flowi4_oif = dev->ifindex;
+		fl4.daddr = htonl(0x08080808); /* destination IP 8.8.8.8 */
+		fl4.saddr = 0;
+		fl4.__fl_common.flowic_tos = 0;
+		fl4.__fl_common.flowic_scope = RT_SCOPE_UNIVERSE;
+		fl4.__fl_common.flowic_proto = IPPROTO_IP;
+
+		/* get gate way items */
+		rt = ip_route_output_key(dev_net(dev), &fl4);
+		if (!IS_ERR(rt)) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0))
+			if (rt->rt_gw_family == AF_INET && rt->rt_gw4) {
+				cur_if->gw_ipaddr = rt->rt_gw4;
+				cur_if->local_ipaddr = fl4.saddr;
+			}
+#else
+			cur_if->gw_ipaddr = rt->rt_gateway;
+			cur_if->local_ipaddr = fl4.saddr;
+#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0) */
+		}
+	}
+}
+
+static void
+wl_ext_arp_detection_handler(struct wl_if_info *cur_if,
+	const wl_event_msg_t *e, void *data)
+{
+	struct dhd_pub *dhd = dhd_get_pub(cur_if->dev);
+	struct net_device *dev = cur_if->dev;
+	struct wl_ext_chan_info chan_info;
+	wl_scan_info_t *scan_info = NULL;
+	uint32 etype = ntoh32(e->event_type);
+	uint32 status =  ntoh32(e->status);
+	uint32 reason = ntoh32(e->reason);
+	uint16 flags =  ntoh16(e->flags);
+	struct osl_timespec cur_ts;
+	uint32 diff_ms = 0;
+	int roam[2] = {0, 0}, roam_off = 1, rssi_threshold = -75, cur_rssi, ret = 0;
+	scb_val_t scb_val;
+	bool send_later = FALSE;
+
+	if (!(dhd->conf->war & ARP_DETECTION_WAR) || (cur_if->ifmode != ISTA_MODE)) {
+		return;
+	}
+
+	if (etype == WLC_E_LINK) {
+		cur_if->gw_ipaddr = 0;
+		if (flags & WLC_EVENT_MSG_LINK) {
+			// Link up
+#ifdef TPUT_MONITOR
+			struct wl_apsta_params *apsta_params = wl_get_apsta_params(dev);
+			uint tput_ms = 1000;
+			dhd->conf->tput_monitor_ms = tput_ms;
+			wl_timer_mod(dhd, &apsta_params->monitor_timer, tput_ms);
+#endif /* TPUT_MONITOR */
+			IAPSTA_INFO(dev->name, "start detection %dms later(etype=%d)\n",
+				ARP_DETECTION_START_MS, etype);
+			wl_timer_mod(dhd, &cur_if->arp_timer, ARP_DETECTION_START_MS);
+		} else {
+			// Link down
+			wl_timer_mod(dhd, &cur_if->arp_timer, 0);
+		}
+	}
+	else if (etype == WLC_E_SET_SSID) {
+		if (status == WLC_E_STATUS_SUCCESS) {
+			IAPSTA_INFO(dev->name, "start detection %dms later(etype=%d)\n",
+				ARP_DETECTION_START_MS, etype);
+			wl_timer_mod(dhd, &cur_if->arp_timer, ARP_DETECTION_START_MS);
+		} else {
+			wl_timer_mod(dhd, &cur_if->arp_timer, 0);
+			cur_if->gw_ipaddr = 0;
+		}
+	}
+	else if (etype == WLC_E_ROAM_PREP) {
+		IAPSTA_INFO(dev->name, "start detection %dms later(etype=%d)\n",
+			ARP_DETECTION_START_MS, etype);
+		wl_timer_mod(dhd, &cur_if->arp_timer, ARP_DETECTION_START_MS);
+		cur_if->gw_ipaddr = 0;
+	}
+	else if ((etype == WLC_E_RESERVED) && (reason == ISAM_RC_ARP_DETECTION)) {
+		if (!wl_ext_sta_connected(cur_if->dev)) {
+			IAPSTA_INFO(dev->name, "skip (dhd not connected %d)\n", cur_if->conn_state);
+			cur_if->gw_ipaddr = 0;
+			send_later = TRUE;
+		}
+		else if (cur_if->gw_ipaddr == 0) {
+			wl_ext_update_default_gateway_ip(cur_if);
+			if (cur_if->gw_ipaddr)
+				IAPSTA_INFO(dev->name, "gateway=%pI4, local=%pI4\n",
+					&cur_if->gw_ipaddr, &cur_if->local_ipaddr);
+			else
+				IAPSTA_INFO(dev->name, "Skip (gateway ip not updated yet)\n");
+			send_later = TRUE;
+		}
+#ifdef TPUT_MONITOR
+		else if (cur_if->tput_info.tput_rx || cur_if->tput_info.tput_rx_kb) {
+			// Don't send ARP if there is Rx traffic
+			send_later = TRUE;
+		}
+#endif /* TPUT_MONITOR */
+		else if (!wl_ext_associated(cur_if->dev)) {
+			IAPSTA_INFO(dev->name, "skip (fw not connected)\n");
+			cur_if->gw_ipaddr = 0;
+			send_later = TRUE;
+		}
+		else {
+			ret = wldev_ioctl_get(dev, WLC_GET_RSSI, &scb_val, sizeof(scb_val_t));
+			cur_rssi = dtoh32(scb_val.val);
+			if (!ret && cur_rssi < rssi_threshold) {
+				// Don't send ARP if RSSI is too low
+				IAPSTA_INFO(dev->name, "skip (low rssi %d < %d)\n",
+					cur_rssi, rssi_threshold);
+				send_later = TRUE;
+			} else if (!ret) {
+				ret = wl_ext_iovar_getint(dev, "roam_off", &roam_off);
+				if (!ret && roam_off == 0) {
+					// Don't send ARP if RSSI lower than roam_trigger
+					memset(&chan_info, 0, sizeof(struct wl_ext_chan_info));
+					wl_ext_get_chan(cur_if->dev, &chan_info);
+					if (chan_info.chan) {
+						roam[1] = chan_info.band;
+						wl_ext_ioctl(dev, WLC_GET_ROAM_TRIGGER, roam, sizeof(roam), 0);
+						if (cur_rssi < roam[0]) {
+							IAPSTA_INFO(dev->name,
+								"skip (rssi %d < roam_trigger %d)\n", cur_rssi, roam[0]);
+							send_later = TRUE;
+						}
+					}
+				}
+			}
+		}
+		if (send_later) {
+			osl_do_gettimeofday(&cur_if->arp_rx_ts);
+			wl_timer_mod(dhd, &cur_if->arp_timer, ARP_DETECTION_INTERVAL);
+			goto exit;
+		}
+
+		// Send ARP
+		IAPSTA_INFO(dev->name, "Send ARP\n");
+		arp_send(ARPOP_REQUEST, ETH_P_ARP, cur_if->gw_ipaddr, dev,
+			cur_if->local_ipaddr, NULL, dev->dev_addr, NULL);
+
+		osl_do_gettimeofday(&cur_ts);
+		diff_ms = osl_do_gettimediff(&cur_ts, &cur_if->arp_rx_ts)/1000;
+		if (diff_ms > (ARP_DETECTION_TIMEOUT * 2 + 100)) {
+			IAPSTA_ERROR(dev->name, "ARP timeout(%dms), trigger disconnect\n", diff_ms);
+#ifdef WL_CFG80211
+			wl_cfg80211_disassoc(dev, WLAN_REASON_DEAUTH_LEAVING);
+			goto exit;
+#endif /* WL_CFG80211 */
+		}
+		else if (diff_ms > ARP_DETECTION_TIMEOUT && diff_ms < (ARP_DETECTION_TIMEOUT+ARP_DETECTION_INTERVAL)) {
+			IAPSTA_ERROR(dev->name, "ARP timeout(%dms), trigger scan\n", diff_ms);
+			scan_info = kzalloc(sizeof(wl_scan_info_t), GFP_KERNEL);
+			if (scan_info) {
+				memset(scan_info, 0, sizeof(wl_scan_info_t));
+				scan_info->bcast_ssid = TRUE;
+#ifdef ARP_DETECTION_2CHAN_SCAN
+				scan_info->channels.chanspec[0] =
+					wf_create_chspec_from_primary(1,
+					WL_CHANSPEC_BW_20, wl_ext_wlcband_to_chanspec_band(WLC_BAND_2G));
+				scan_info->channels.chanspec[1] =
+					wf_create_chspec_from_primary(6,
+					WL_CHANSPEC_BW_20, wl_ext_wlcband_to_chanspec_band(WLC_BAND_2G));
+				scan_info->channels.count = 2;
+#else
+				memset(&chan_info, 0, sizeof(struct wl_ext_chan_info));
+				wl_ext_get_chanspec(dev, &chan_info);
+				if (!chan_info.chan) {
+					chan_info.band = WLC_BAND_2G;
+					chan_info.chan = 1;
+				}
+				scan_info->channels.chanspec[0] =
+					wf_create_chspec_from_primary(chan_info.chan,
+					WL_CHANSPEC_BW_20, wl_ext_wlcband_to_chanspec_band(chan_info.band));
+				scan_info->channels.count = 1;
+#endif /* ARP_DETECTION_2CHAN_SCAN */
+				wl_escan_set_scan(dev, scan_info);
+				kfree(scan_info);
+			} else {
+				IAPSTA_ERROR(dev->name, "kzalloc failed\n");
+			}
+		}
+		wl_timer_mod(dhd, &cur_if->arp_timer, ARP_DETECTION_INTERVAL);
+	}
+
+exit:
+	return;
+}
+#endif /* ARP_DETECTION */
 
 void
 wl_ext_iapsta_link(struct wl_if_info *cur_if,
@@ -5411,6 +5868,7 @@ wl_ext_iapsta_link(struct wl_if_info *cur_if,
 				"connect failed event=%d, reason=%d, status=%d\n",
 				event_type, reason, status);
 			wl_clr_isam_status(cur_if, STA_CONNECTING);
+			wl_clr_isam_status(cur_if, STA_CONNECTED);
 			wake_up_interruptible(&apsta_params->netif_change_event);
 #ifdef PROPTX_MAXCOUNT
 			wl_ext_update_wlfc_maxcount(dhd);
@@ -5477,16 +5935,40 @@ wl_ext_iapsta_link(struct wl_if_info *cur_if,
 	}
 }
 
+#ifdef WL_PASSIVE_CHAN_UPDATE
+void
+wl_ext_set_wiphy_update(struct net_device *dev, bool set)
+{
+	struct dhd_pub *dhd = dhd_get_pub(dev);
+	struct wl_apsta_params *apsta_params = dhd->iapsta_params;
+
+	IAPSTA_INFO(dev->name, "%s\n", set ? "SET" : "CLR");
+	apsta_params->wiphy_update = set;
+}
+
+bool
+wl_ext_get_wiphy_update(struct net_device *dev)
+{
+	struct dhd_pub *dhd = dhd_get_pub(dev);
+	struct wl_apsta_params *apsta_params = dhd->iapsta_params;
+
+	if (apsta_params->wiphy_update)
+		return TRUE;
+
+	return FALSE;
+}
+#endif /* WL_PASSIVE_CHAN_UPDATE */
+
 static void
 wl_ext_iapsta_ccode(struct wl_if_info *cur_if,
 	const wl_event_msg_t *e, void *data)
 {
 	struct dhd_pub *dhd = dhd_get_pub(cur_if->dev);
-#if defined(WL_CFG80211) && defined(WL_ESCAN)
+#ifdef WL_PASSIVE_CHAN_UPDATE
 	struct wl_apsta_params *apsta_params = dhd->iapsta_params;
 	struct bcm_cfg80211 *cfg = wl_get_cfg(cur_if->dev);
 	uint32 status =  ntoh32(e->status);
-#endif /* WL_CFG80211 && WL_ESCAN*/
+#endif /* WL_PASSIVE_CHAN_UPDATE */
 	uint32 event_type = ntoh32(e->event_type);
 	char country_str[WLC_CNTRY_BUF_SZ] = { 0 };
 	wl_country_t cspec = {{0}, 0, {0}};
@@ -5499,20 +5981,18 @@ wl_ext_iapsta_ccode(struct wl_if_info *cur_if,
 		dhd_conf_get_country(dhd, &cspec);
 		WL_MSG(cur_if->dev->name, "Country code: %s (%s/%d)\n",
 			cspec.country_abbrev, cspec.ccode, cspec.rev);
-#if defined(WL_CFG80211) && defined(WL_ESCAN)
-		if (!(dhd->op_mode & DHD_FLAG_MFG_MODE)) {
-			wl_escan_passive_chan_scan(cur_if->dev);
-			apsta_params->wiphy_update = TRUE;
-		}
-#endif /* WL_CFG80211 && WL_ESCAN */
+#ifdef WL_PASSIVE_CHAN_UPDATE
+		if (!wl_escan_passive_chan_scan(cur_if->dev))
+			wl_ext_set_wiphy_update(cur_if->dev, TRUE);
+#endif /* WL_PASSIVE_CHAN_UPDATE */
 	}
-#if defined(WL_CFG80211) && defined(WL_ESCAN)
+#ifdef WL_PASSIVE_CHAN_UPDATE
 	else if (event_type == WLC_E_ESCAN_RESULT && status == WLC_E_STATUS_SUCCESS &&
 			apsta_params->wiphy_update) {
 		wl_update_wiphybands(cfg, FALSE);
-		apsta_params->wiphy_update = FALSE;
+		wl_ext_set_wiphy_update(cur_if->dev, FALSE);
 	}
-#endif /* WL_CFG80211 && WL_ESCAN */
+#endif /* WL_PASSIVE_CHAN_UPDATE */
 }
 
 void
@@ -5588,54 +6068,61 @@ wl_ext_iapsta_event(struct net_device *dev, void *argu,
 #ifdef RXF0OVFL_REINIT_WAR
 	wl_ext_rxf0ovfl_reinit_handler(cur_if, e, data);
 #endif /* RXF0OVFL_REINIT_WAR */
+#ifdef ARP_DETECTION
+	wl_ext_arp_detection_handler(cur_if, e, data);
+#endif /* ARP_DETECTION */
 
 	return;
 }
 
 static int
-wl_ext_isam_dev_status(struct wl_if_info *cur_if, ifmode_t ifmode,
+wl_ext_link_status(struct net_device *dev, char *dump_buf, int dump_len)
+{
+	struct ether_addr bssid;
+	struct wl_ext_chan_info chan_info;
+	u32 chanspec = 0;
+	char rssi_buf[16], sec_str[64];
+	int dump_written = 0;
+	wlc_ssid_t ssid = { 0, {0} };
+
+	wl_ext_ioctl(dev, WLC_GET_SSID, &ssid, sizeof(ssid), 0);
+	wl_ext_get_sec(dev, sec_str, sizeof(sec_str), FALSE);
+	memset(rssi_buf, 0, sizeof(rssi_buf));
+	wl_phy_rssi_ant(dev, (char *)&bssid, rssi_buf, sizeof(rssi_buf));
+	wldev_ioctl(dev, WLC_GET_BSSID, &bssid, sizeof(bssid), 0);
+	chanspec = wl_ext_get_chanspec(dev, &chan_info);
+	dump_written += snprintf(dump_buf+dump_written, dump_len,
+		"\n" DHD_LOG_PREFIXS "[%s] bssid=%pM, "
+		"chan=%s-%-3d(%sMHz), rssi=%s, sec=%-20s, SSID=\"%s\"",
+		dev->name, &bssid, WLCBAND2STR(chan_info.band), chan_info.chan,
+		wf_chspec_to_bw_str(chanspec), rssi_buf, sec_str, ssid.SSID);
+
+	return dump_written;
+}
+
+static int
+wl_ext_isam_dev_status(struct net_device *dev, ifmode_t ifmode,
 	char *dump_buf, int dump_len)
 {
-	struct net_device *dev = cur_if->dev;
-	struct wl_chan_info chan_info;
-	wlc_ssid_t ssid = { 0, {0} };
-	struct ether_addr bssid;
-	scb_val_t scb_val;
-	char sec[64];
-	u32 chanspec = 0;
 	int dump_written = 0;
 
-	if (dev) {
-		memset(&ssid, 0, sizeof(ssid));
-		memset(&bssid, 0, sizeof(bssid));
-		memset(&scb_val, 0, sizeof(scb_val));
-		memset(&chan_info, 0, sizeof(struct wl_chan_info));
-		if (wl_ext_associated(dev)) {
-			wl_ext_ioctl(dev, WLC_GET_SSID, &ssid, sizeof(ssid), 0);
-			wldev_ioctl(dev, WLC_GET_BSSID, &bssid, sizeof(bssid), 0);
-			wldev_ioctl(dev, WLC_GET_RSSI, &scb_val, sizeof(scb_val_t), 0);
-			chanspec = wl_ext_get_chanspec(dev, &chan_info);
-			wl_ext_get_sec(dev, ifmode, sec, sizeof(sec), FALSE);
-			dump_written += snprintf(dump_buf+dump_written, dump_len,
-				"\n" DHD_LOG_PREFIXS "[%s]: bssid=%pM, "
-				"chan=%s-%-3d(0x%x %sMHz), rssi=%3d, sec=%-20s, SSID=\"%s\"",
-				dev->name, &bssid, WLCBAND2STR(chan_info.band), chan_info.chan, chanspec,
-				wf_chspec_to_bw_str(chanspec), dtoh32(scb_val.val), sec, ssid.SSID);
-			if (ifmode == IAP_MODE || ifmode == IGO_MODE) {
-				dump_written += wl_ext_assoclist(dev, NULL,
-					dump_buf+dump_written, dump_len-dump_written);
-			}
-#ifdef WLMESH
-			else if (ifmode == IMESH_MODE) {
-				dump_written += snprintf(dump_buf+dump_written, dump_len, "\n");
-				dump_written += wl_ext_mesh_peer_status(dev, NULL,
-					dump_buf+dump_written, dump_len-dump_written);
-			}
-#endif /* WLMESH */
-		} else {
-			dump_written += snprintf(dump_buf+dump_written, dump_len,
-				"\n" DHD_LOG_PREFIXS "[%s]:", dev->name);
+	if (wl_ext_associated(dev)) {
+		dump_written += wl_ext_link_status(dev,
+			dump_buf+dump_written, dump_len-dump_written);
+		if (ifmode == IAP_MODE || ifmode == IGO_MODE) {
+			dump_written += wl_ext_assoclist(dev, NULL,
+				dump_buf+dump_written, dump_len-dump_written);
 		}
+#ifdef WLMESH
+		else if (ifmode == IMESH_MODE) {
+			dump_written += snprintf(dump_buf+dump_written, dump_len, "\n");
+			dump_written += wl_ext_mesh_peer_status(dev, NULL,
+				dump_buf+dump_written, dump_len-dump_written);
+		}
+#endif /* WLMESH */
+	} else {
+		dump_written += snprintf(dump_buf+dump_written, dump_len,
+			"\n" DHD_LOG_PREFIXS "[%s]", dev->name);
 	}
 
 	return dump_written;
@@ -5646,6 +6133,9 @@ wl_ext_isam_status(struct net_device *dev, char *command, int total_len)
 {
 	struct wl_apsta_params *apsta_params = wl_get_apsta_params(dev);
 	struct wl_if_info *cur_if = NULL;
+#ifdef WLDWDS
+	struct wl_dwds_info *dwds_info = NULL;
+#endif /* WLDWDS */
 	char *dump_buf = NULL;
 	int dump_len = WL_DUMP_BUF_LEN, dump_written = 0;
 	int i;
@@ -5661,22 +6151,19 @@ wl_ext_isam_status(struct net_device *dev, char *command, int total_len)
 		for (i=0; i<MAX_IF_NUM; i++) {
 			cur_if = &apsta_params->if_info[i];
 			if (cur_if->dev) {
-				dump_written += wl_ext_isam_dev_status(cur_if,
-					cur_if->ifmode,
+				dump_written += wl_ext_isam_dev_status(cur_if->dev, cur_if->ifmode,
 					dump_buf+dump_written, dump_len-dump_written);
 			}
-#ifdef WLDWDS
-			if (cur_if->ifmode == IAP_MODE) {
-				for (i=0; i<MAX_DWDS_IF_NUM; i++) {
-					if (apsta_params->dwds_info[i].dev) {
-						dump_written += wl_ext_isam_dev_status(apsta_params->dwds_info[i],
-							IAP_MODE,
-							dump_buf+dump_written, dump_len-dump_written);
-					}
-				}
-			}
-#endif /* WLDWDS */
 		}
+#ifdef WLDWDS
+		for (i=0; i<MAX_DWDS_IF_NUM; i++) {
+			dwds_info = &apsta_params->dwds_info[i];
+			if (dwds_info->dev) {
+				dump_written += wl_ext_isam_dev_status(dwds_info->dev, IAP_MODE,
+					dump_buf+dump_written, dump_len-dump_written);
+			}
+		}
+#endif /* WLDWDS */
 		IAPSTA_INFO(dev->name, "%s\n", dump_buf);
 	}
 
@@ -6714,7 +7201,7 @@ wl_ext_enable_iface(struct net_device *dev, char *ifname, int wait_up, bool lock
 	struct wl_apsta_params *apsta_params = dhd->iapsta_params;
 	apstamode_t apstamode = apsta_params->apstamode;
 	struct wl_if_info *cur_if = NULL, *tmp_if = NULL;
-	struct wl_chan_info chan_info;
+	struct wl_ext_chan_info chan_info;
 	struct wl_conn_info conn_info;
 	u32 timeout;
 
@@ -6769,7 +7256,7 @@ wl_ext_enable_iface(struct net_device *dev, char *ifname, int wait_up, bool lock
 		goto exit;
 	}
 
-	memset(&chan_info, 0, sizeof(struct wl_chan_info));
+	memset(&chan_info, 0, sizeof(struct wl_ext_chan_info));
 	wl_ext_get_chan(cur_if->dev, &chan_info);
 	if (chan_info.chan) {
 		IAPSTA_INFO(cur_if->ifname, "Associated\n");
@@ -7273,42 +7760,6 @@ wl_ext_iapsta_alive_postinit(struct net_device *dev)
 }
 #endif
 
-static int
-wl_ext_iapsta_get_rsdb(struct net_device *net)
-{
-	struct dhd_pub *dhd = dhd_get_pub(net);
-	s8 iovar_buf[WLC_IOCTL_SMLEN];
-	wl_config_t *rsdb_p;
-	int ret = 0, rsdb = 0;
-
-	if (dhd->conf->chip == BCM4359_CHIP_ID || dhd->conf->chip == BCM4375_CHIP_ID ||
-			dhd->conf->chip == BCM4382_CHIP_ID) {
-		ret = wldev_iovar_getbuf(net, "rsdb_mode", NULL, 0,
-			iovar_buf, WLC_IOCTL_SMLEN, NULL);
-		if (!ret) {
-			if (dhd->conf->fw_type == FW_TYPE_MESH) {
-				rsdb = 1;
-			} else {
-				rsdb_p = (wl_config_t *) iovar_buf;
-				rsdb = rsdb_p->status;
-				IAPSTA_INFO(net->name, "config=%d, status=%d\n",
-					rsdb_p->config, rsdb_p->status);
-			}
-		}
-	}
-	else if (dhd->conf->chip == BCM4383_CHIP_ID) {
-		ret = wldev_iovar_getbuf(net, "rsdb_mode", NULL, 0,
-			iovar_buf, WLC_IOCTL_SMLEN, NULL);
-		if (!ret) {
-			rsdb = 1;
-		}
-	}
-
-	IAPSTA_INFO(net->name, "rsdb_mode=%d\n", rsdb);
-
-	return rsdb;
-}
-
 static void
 wl_ext_iapsta_postinit(struct wl_if_info *cur_if)
 {
@@ -7317,9 +7768,9 @@ wl_ext_iapsta_postinit(struct wl_if_info *cur_if)
 
 	IAPSTA_TRACE(cur_if->ifname, "ifidx=%d\n", cur_if->ifidx);
 	if (cur_if->ifidx == 0) {
-		apsta_params->rsdb = wl_ext_iapsta_get_rsdb(cur_if->dev);
-		apsta_params->vsdb = FALSE;
-		apsta_params->csa = dhd->conf->csa;
+		apsta_params->rsdb = dhd_conf_rsdb_chip(dhd);
+		apsta_params->vsdb = dhd_conf_vsdb_chip(dhd);
+		apsta_params->csa = dhd_conf_csa_chip(dhd);
 		apsta_params->acs = 0;
 		apsta_params->radar = wl_ext_radar_detect(cur_if->dev);
 		if (dhd->conf->fw_type == FW_TYPE_MESH)
@@ -7342,19 +7793,6 @@ wl_ext_iapsta_postinit(struct wl_if_info *cur_if)
 #ifdef PROPTX_MAXCOUNT
 	wl_ext_update_wlfc_maxcount(dhd);
 #endif /* PROPTX_MAXCOUNT */
-
-}
-
-void
-wl_ext_iapsta_get_vif_macaddr(int ifidx, u8 *mac_addr)
-{
-	if (ifidx >= 2) {
-		IAPSTA_TRACE("wlan", "ifidx=%d\n", ifidx);
-		mac_addr[0] |= 0x02;
-		mac_addr[4] ^= 0x80;
-		mac_addr[4] += ifidx;
-		mac_addr[5] += (ifidx-1);
-	}
 }
 
 int
@@ -7370,9 +7808,12 @@ wl_ext_iapsta_attach_name(struct net_device *net, int ifidx)
 	}
 	if (ifidx == 0) {
 		strcpy(cur_if->ifname, net->name);
-		wl_ext_iapsta_postinit(cur_if);
 		wl_set_isam_status(cur_if, IF_READY);
+		wl_ext_iapsta_postinit(cur_if);
 		wl_ext_init_mchan_mode(cur_if);
+#if defined(SET_XPS_CPUS) || defined(SET_RPS_CPUS)
+		wl_ext_iapsta_set_xps(cur_if);
+#endif /* SET_XPS_CPUS ||SET_RPS_CPUS  */
 	} else if (cur_if && wl_get_isam_status(cur_if, IF_ADDING)) {
 		strcpy(cur_if->ifname, net->name);
 		wl_ext_iapsta_postinit(cur_if);
@@ -7414,7 +7855,7 @@ wl_ext_iapsta_update_net_device(struct net_device *net, int ifidx)
 			u8 mac_addr[ETH_ALEN];
 			memcpy(mac_addr, primary_if->dev->dev_addr, ETHER_ADDR_LEN);
 			mac_addr[0] |= 0x02;
-			wl_ext_iapsta_get_vif_macaddr(ifidx, mac_addr);
+			wl_ext_get_vif_macaddr(primary_if->dev, WL_IF_TYPE_AP, ifidx, mac_addr);
 			DEV_ADDR_SET(net, mac_addr);
 		}
 #endif /* WL_STATIC_IF */
@@ -7567,6 +8008,9 @@ wl_ext_iapsta_attach_netdev(struct net_device *net, int ifidx, uint8 bssidx)
 #ifdef KEY_INSTALL_CHECK
 		wl_timer_register(net, &cur_if->key_install_timer, wl_ext_key_install_timeout);
 #endif /* KEY_INSTALL_CHECK */
+#ifdef ARP_DETECTION
+		wl_timer_register(net, &cur_if->arp_timer, wl_ext_arp_detection_timeout);
+#endif /* ARP_DETECTION */
 	}
 
 	return 0;
@@ -7592,6 +8036,9 @@ wl_ext_iapsta_dettach_netdev(struct net_device *net, int ifidx)
 #ifdef EAPOL_RESEND
 		wl_ext_release_eapol_txpkt(dhd, ifidx, FALSE);
 #endif /* EAPOL_RESEND */
+#ifdef ARP_DETECTION
+		wl_timer_deregister(net, &cur_if->arp_timer);
+#endif /* ARP_DETECTION */
 #ifdef KEY_INSTALL_CHECK
 		wl_timer_deregister(net, &cur_if->key_install_timer);
 #endif /* KEY_INSTALL_CHECK */
@@ -7644,13 +8091,13 @@ wl_ext_iapsta_dettach(struct net_device *net)
 	IAPSTA_TRACE(net->name, "Enter\n");
 
 	if (g_ioctl_buf) {
-		kfree(g_ioctl_buf);
+		KVMFREE(dhd->osh, g_ioctl_buf, WL_DUMP_BUF_LEN);
 		g_ioctl_buf = NULL;
 	}
 
 	if (dhd->iapsta_params) {
 		wl_ext_iapsta_deinit_priv(net);
-		kfree(dhd->iapsta_params);
+		MFREE(dhd->osh, dhd->iapsta_params, sizeof(struct wl_apsta_params));
 		dhd->iapsta_params = NULL;
 	}
 }
@@ -7664,7 +8111,7 @@ wl_ext_iapsta_attach(struct net_device *net)
 
 	IAPSTA_TRACE(net->name, "Enter\n");
 
-	iapsta_params = kzalloc(sizeof(struct wl_apsta_params), GFP_KERNEL);
+	iapsta_params = MALLOCZ(dhd->osh, sizeof(struct wl_apsta_params));
 	if (unlikely(!iapsta_params)) {
 		IAPSTA_ERROR(net->name, "Can not allocate apsta_params\n");
 		ret = -ENOMEM;
@@ -7673,7 +8120,7 @@ wl_ext_iapsta_attach(struct net_device *net)
 	dhd->iapsta_params = (void *)iapsta_params;
 
 	if (!g_ioctl_buf) {
-		g_ioctl_buf = kmalloc(WL_DUMP_BUF_LEN, GFP_KERNEL);
+		g_ioctl_buf = KVMALLOC(dhd->osh, WL_DUMP_BUF_LEN);
 		if (unlikely(!g_ioctl_buf)) {
 			IAPSTA_ERROR(net->name, "Can not allocate g_ioctl_buf\n");
 			ret = -ENOMEM;

@@ -1,7 +1,7 @@
 /*
  * IP Packet Parser Module.
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -20,7 +20,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -61,7 +61,9 @@
 #include <dhd_proto.h>
 #include <bcmtcp.h>
 #endif /* DHDTCPACK_SUPPRESS || DHDTCPSYNC_FLOOD_BLK */
-
+#ifdef PROP_TXSTATUS
+#include <dhd_wlfc.h>
+#endif /* PROP_TXSTATUS */
 /* special values */
 /* 802.3 llc/snap header */
 static const uint8 llc_snap_hdr[SNAP_HDR_LEN] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00};
@@ -792,7 +794,7 @@ dhd_tcpack_suppress(dhd_pub_t *dhdp, void *pkt)
 	DHD_TRACE(("%s %d: TCP pkt!\n", __FUNCTION__, __LINE__));
 
 	/* is it an ack ? Allow only ACK flag, not to suppress others. */
-	if (new_tcp_hdr[TCP_FLAGS_OFFSET] != TCP_FLAG_ACK) {
+	if (new_tcp_hdr[TCP_FLAGS_OFFSET] != DHD_TCP_FLAG_ACK) {
 		DHD_TRACE(("%s %d: Do not touch TCP flag 0x%x\n",
 			__FUNCTION__, __LINE__, new_tcp_hdr[TCP_FLAGS_OFFSET]));
 		goto exit;
@@ -893,6 +895,7 @@ dhd_tcpack_suppress(dhd_pub_t *dhdp, void *pkt)
 				new_tcp_hdr_len == old_tcp_hdr_len) {
 				ASSERT(memcmp(new_ether_hdr, old_ether_hdr, ETHER_HDR_LEN) == 0);
 				bcopy(new_ip_hdr, old_ip_hdr, new_ip_total_len);
+
 				PKTFREE(dhdp->osh, pkt, FALSE);
 				DHD_TRACE(("%s %d: TCP ACK replace %u -> %u\n",
 					__FUNCTION__, __LINE__, old_tcpack_num, new_tcp_ack_num));
@@ -1031,7 +1034,7 @@ dhd_tcpdata_info_get(dhd_pub_t *dhdp, void *pkt)
 
 	ASSERT(ip_total_len > ip_hdr_len + tcp_hdr_len);
 
-	if ((tcp_hdr[TCP_FLAGS_OFFSET] & TCP_FLAG_PSH) == 0) {
+	if ((tcp_hdr[TCP_FLAGS_OFFSET] & DHD_TCP_FLAG_PSH) == 0) {
 		DHD_TRACE(("%s %d: Not interested TCP DATA packet\n", __FUNCTION__, __LINE__));
 		goto exit;
 	}
@@ -1257,7 +1260,7 @@ dhd_tcpack_hold(dhd_pub_t *dhdp, void *pkt, int ifidx)
 	DHD_TRACE(("%s %d: TCP pkt!\n", __FUNCTION__, __LINE__));
 
 	/* is it an ack ? Allow only ACK flag, not to suppress others. */
-	if (new_tcp_hdr[TCP_FLAGS_OFFSET] != TCP_FLAG_ACK) {
+	if (new_tcp_hdr[TCP_FLAGS_OFFSET] != DHD_TCP_FLAG_ACK) {
 		DHD_TRACE(("%s %d: Do not touch TCP flag 0x%x\n",
 			__FUNCTION__, __LINE__, new_tcp_hdr[TCP_FLAGS_OFFSET]));
 		goto exit;
@@ -1444,8 +1447,8 @@ dhd_tcpdata_get_flag(dhd_pub_t *dhdp, void *pkt)
 
 	flags = (uint8)tcp_hdr[TCP_FLAGS_OFFSET];
 
-	if (flags & TCP_FLAG_SYN) {
-		if (flags & TCP_FLAG_ACK) {
+	if (flags & DHD_TCP_FLAG_SYN) {
+		if (flags & DHD_TCP_FLAG_ACK) {
 			return FLAG_SYNCACK;
 		}
 		return FLAG_SYNC;

@@ -1,7 +1,7 @@
 /*
  * BCMSDH Function Driver for the native SDIO/MMC driver in the Linux Kernel
  *
- * Copyright (C) 2024 Synaptics Incorporated. All rights reserved.
+ * Copyright (C) 2025 Synaptics Incorporated. All rights reserved.
  *
  * This software is licensed to you under the terms of the
  * GNU General Public License version 2 (the "GPL") with Broadcom special exception.
@@ -20,7 +20,7 @@
  * SYNAPTICS' TOTAL CUMULATIVE LIABILITY TO ANY PARTY SHALL NOT
  * EXCEED ONE HUNDRED U.S. DOLLARS
  *
- * Copyright (C) 2024, Broadcom.
+ * Copyright (C) 2025, Broadcom.
  *
  *      Unless you and Broadcom execute a separate written software license
  * agreement governing use of this software, this software is licensed to you
@@ -96,26 +96,46 @@ extern int sdio_function_init(void);
 extern void sdio_function_cleanup(void);
 #endif /* BCMSDH_MODULE */
 
+/* Power control methods:
+  * MMC_SW_RESET: WL_REG_ON control in dhd_gpio.c
+  * MMC_HW_RESET: WL_REG_ON can be control in pwrseq_simple.c of MMC stack, but need
+  *   MMC_POWER_OFF_PATCH to export mmc_power() from MMC stack
+  * BUS_POWER_RESTORE: WL_REG_ON control in dhd_gpio.c or pwrseq_simple.c?
+  */
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 18, 0)
+#undef MMC_SW_RESET
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0)
+#undef MMC_HW_RESET
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(2, 6, 32) || LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+#undef BUS_POWER_RESTORE
+#endif
+
+
 #if !defined(OOB_INTR_ONLY)
 static void IRQHandler(struct sdio_func *func);
 static void IRQHandlerF2(struct sdio_func *func);
 #endif /* !defined(OOB_INTR_ONLY) */
 static int sdioh_sdmmc_get_cisaddr(sdioh_info_t *sd, uint32 regaddr);
 #if defined(ENABLE_INSMOD_NO_FW_LOAD)
-#if defined(MMC_SW_RESET) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 18, 0)
+#if defined(MMC_SW_RESET)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
 extern int mmc_sw_reset(struct mmc_card *card);
 #else
 extern int mmc_sw_reset(struct mmc_host *host);
 #endif
-#elif defined(MMC_HW_RESET) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0)
+#elif defined(MMC_HW_RESET)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)
 extern int mmc_hw_reset(struct mmc_card *card);
 #else
 extern int mmc_hw_reset(struct mmc_host *host);
 #endif
-#elif defined(BUS_POWER_RESTORE) && \
-LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 32) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
+#ifdef MMC_POWER_OFF_PATCH
+extern int mmc_power_off(struct mmc_host *host);
+#endif /* MMC_POWER_OFF_PATCH */
+#elif defined(BUS_POWER_RESTORE)
 #undef MMC_SW_RESET
 #undef MMC_HW_RESET
 #else
@@ -132,8 +152,8 @@ extern PBCMSDH_SDMMC_INSTANCE gInstance;
 #define CUSTOM_SDIO_F2_BLKSIZE		DEFAULT_SDIO_F2_BLKSIZE
 #else
 #define CUSTOM_SDIO_F2_BLKSIZE     DYNAMIC_F2_BLKSIZE_FOR_NONLEGACY
+#endif /* DYNAMIC_F2_BLKSIZE_FOR_NONLEGACY */
 #endif /* CUSTOM_SDIO_F2_BLKSIZE */
-#endif
 
 #define DEFAULT_SDIO_F1_BLKSIZE		64
 #ifndef CUSTOM_SDIO_F1_BLKSIZE
@@ -196,6 +216,330 @@ uint8 sdmmc_get_timing(sdioh_info_t *sd);
 void  sdmmc_set_clock_rate(sdioh_info_t *sd, uint hz);
 uint  sdmmc_get_clock_rate(sdioh_info_t *sd);
 void  sdmmc_set_clock_divisor(sdioh_info_t *sd, uint sd_div);
+
+#define SD_DEFAULT	-1
+#define SD_HSMODE_DISABLE	0
+#define SD_HSMODE_ENABLE	1
+int sd_hsmode = SD_DEFAULT;
+module_param(sd_hsmode, int, 0);
+
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 3, 0))
+#define HIGH_SPEED_MAX_DTR	50000000
+#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(3, 3, 0) */
+
+#define SD_UHSIMODE_SDR12	0
+#define SD_UHSIMODE_SDR25	1
+#define SD_UHSIMODE_SDR50	2
+#define SD_UHSIMODE_SDR104	3
+#define SD_UHSIMODE_DDR50	4
+int sd_uhsimode = SD_DEFAULT;
+module_param(sd_uhsimode, int, 0);
+
+#define MAX_DTS_INDEX       (3)
+#define DRVSTRN_MAX_CHAR    ('D')
+#define DRVSTRN_IGNORE_CHAR (' ')
+
+char DTS_vals[MAX_DTS_INDEX + 1] = {
+	0x10, /* SDIO_DTSx_SET_TYPE_A */
+	0x00, /* SDIO_DTSx_SET_TYPE_B */
+	0x20, /* SDIO_DTSx_SET_TYPE_C */
+	0x30, /* SDIO_DTSx_SET_TYPE_D */
+	};
+
+char sd_ds[2] = {DRVSTRN_IGNORE_CHAR};
+module_param_string(sd_ds, sd_ds, 2, 0);
+
+/* sd_timing:
+  * MMC_TIMING_LEGACY	0
+  * MMC_TIMING_MMC_HS	1
+  * MMC_TIMING_SD_HS		2
+  * MMC_TIMING_UHS_SDR12		3
+  * MMC_TIMING_UHS_SDR25		4
+  * MMC_TIMING_UHS_SDR50		5
+  * MMC_TIMING_UHS_SDR104	6
+  * MMC_TIMING_UHS_DDR50		7
+  * MMC_TIMING_MMC_DDR52	8
+  * MMC_TIMING_MMC_HS200		9
+  * MMC_TIMING_MMC_HS400		10
+*/
+int sd_timing = SD_DEFAULT;
+module_param(sd_timing, int, 0);
+
+typedef struct sd_hsmode_entry {
+	u32 devid;
+	int sd_hsmode;
+} sd_hsmode_entry_t;
+
+typedef struct sd_uhsimode_entry {
+	u32 devid;
+	int sd_uhsimode;
+} sd_uhsimode_entry_t;
+
+typedef struct sd_ds_entry {
+	u32 devid;
+	char sd_ds[2];
+} sd_ds_entry_t;
+
+typedef struct sd_timing_uhs_entry {
+	u32 devid;
+	int sd_timing;
+} sd_timing_entry_t;
+
+typedef struct sd_clock_entry {
+	u32 devid;
+	uint sd_clock;
+} sd_clock_entry_t;
+
+static const sd_hsmode_entry_t sd_hsmode_lookup_tbl[] = {
+#ifdef SD_HSMODE_SYN4612
+	{BCM4612_CHIP_ID, SD_HSMODE_SYN4612},
+#endif /* SD_HSMODE_SYN4612 */
+};
+
+static const sd_uhsimode_entry_t sd_uhsimode_lookup_tbl[] = {
+#ifdef SD_UHSIMODE_SYN4612
+	{BCM4612_CHIP_ID, SD_UHSIMODE_SYN4612},
+#endif /* SD_UHSIMODE_SYN4612 */
+};
+
+static const sd_ds_entry_t sd_ds_lookup_tbl[] = {
+#ifdef SD_DS_SYN4612
+	{BCM4612_CHIP_ID, SD_DS_SYN4612},
+#endif /* SD_DS_SYN4612 */
+};
+
+static const sd_timing_entry_t sd_timing_lookup_tbl[] = {
+#ifdef SD_TIMING_SYN4612
+	{BCM4612_CHIP_ID, SD_TIMING_SYN4612},
+#endif /* SD_TIMING_SYN4612 */
+};
+
+static const sd_clock_entry_t sd_clock_lookup_tbl[] = {
+#ifdef SD_CLOCK_SYN4612
+	{BCM4612_CHIP_ID, SD_CLOCK_SYN4612},
+#endif /* SD_CLOCK_SYN4612 */
+};
+
+static int
+sdioh_hsmode_lookup(uint32 devid)
+{
+	uint i;
+
+	for (i = 0; i < ARRAYSIZE(sd_hsmode_lookup_tbl); i++) {
+		if (devid == sd_hsmode_lookup_tbl[i].devid)
+			return sd_hsmode_lookup_tbl[i].sd_hsmode;
+	}
+	return sd_hsmode;
+}
+
+static int
+sdioh_uhsimode_lookup(uint32 devid)
+{
+	uint i;
+
+	for (i = 0; i < ARRAYSIZE(sd_uhsimode_lookup_tbl); i++) {
+		if (devid == sd_uhsimode_lookup_tbl[i].devid)
+			return sd_uhsimode_lookup_tbl[i].sd_uhsimode;
+	}
+	return sd_uhsimode;
+}
+
+static char
+sdioh_ds_lookup(uint32 devid)
+{
+	char ds = sd_ds[0];
+	uint i;
+
+	for (i = 0; i < ARRAYSIZE(sd_ds_lookup_tbl); i++) {
+		if (devid == sd_ds_lookup_tbl[i].devid) {
+			return sd_ds_lookup_tbl[i].sd_ds[0];
+		}
+	}
+	return ds;
+}
+
+static int
+sdioh_timing_lookup(uint32 devid)
+{
+	uint i;
+
+	for (i = 0; i < ARRAYSIZE(sd_timing_lookup_tbl); i++) {
+		if (devid == sd_timing_lookup_tbl[i].devid)
+			return sd_timing_lookup_tbl[i].sd_timing;
+	}
+	return sd_timing;
+}
+
+static uint
+sdioh_clock_lookup(uint32 devid)
+{
+	uint i;
+
+	for (i = 0; i < ARRAYSIZE(sd_clock_lookup_tbl); i++) {
+		if (devid == sd_clock_lookup_tbl[i].devid)
+			return sd_clock_lookup_tbl[i].sd_clock;
+	}
+	return sd_clock;
+}
+
+static char
+sdioh_sdmode_to_ds(int hsmode, int uhsimode)
+{
+	char ds = sd_ds[0];
+
+	if (uhsimode >= SD_UHSIMODE_SDR12) {
+		switch (uhsimode) {
+		case SD_UHSIMODE_SDR12:
+		case SD_UHSIMODE_SDR25:
+		case SD_UHSIMODE_SDR50:
+		case SD_UHSIMODE_SDR104:
+		case SD_UHSIMODE_DDR50:
+			ds = 'B';
+			break;
+		default:
+			break;
+		}
+	}
+
+	return ds;
+}
+
+static u32
+sdioh_sdmode_to_timing(int hsmode, int uhsimode)
+{
+	int timing = sd_timing;
+
+	if (uhsimode >= SD_UHSIMODE_SDR12) {
+		switch (uhsimode) {
+		case SD_UHSIMODE_SDR12:
+			timing = MMC_TIMING_UHS_SDR12;
+			break;
+		case SD_UHSIMODE_SDR25:
+			timing = MMC_TIMING_UHS_SDR25;
+			break;
+		case SD_UHSIMODE_SDR50:
+			timing = MMC_TIMING_UHS_SDR50;
+			break;
+		case SD_UHSIMODE_SDR104:
+			timing = MMC_TIMING_UHS_SDR104;
+			break;
+		case SD_UHSIMODE_DDR50:
+			timing = MMC_TIMING_UHS_DDR50;
+			break;
+		default:
+			break;
+		}
+	}
+	else {
+		switch (hsmode) {
+		case SD_HSMODE_DISABLE:
+			timing = MMC_TIMING_LEGACY;
+			break;
+		case SD_HSMODE_ENABLE:
+			timing = MMC_TIMING_SD_HS;
+			break;
+		default:
+			break;
+		}
+	}
+
+	return timing;
+}
+
+static u32
+sdioh_sdmode_to_clock(int hsmode, int uhsimode)
+{
+	uint clock = sd_clock;
+
+	if (uhsimode >= SD_UHSIMODE_SDR12) {
+		switch (uhsimode) {
+		case SD_UHSIMODE_SDR12:
+			clock = UHS_SDR12_MAX_DTR;
+			break;
+		case SD_UHSIMODE_SDR25:
+			clock = UHS_SDR25_MAX_DTR;
+			break;
+		case SD_UHSIMODE_SDR50:
+			clock = UHS_SDR50_MAX_DTR;
+			break;
+		case SD_UHSIMODE_SDR104:
+			clock = UHS_SDR104_MAX_DTR;
+			break;
+		case SD_UHSIMODE_DDR50:
+			clock = UHS_DDR50_MAX_DTR;
+			break;
+		default:
+			break;
+		}
+	}
+	else {
+		switch (hsmode) {
+		case SD_HSMODE_DISABLE:
+			clock = UHS_SDR12_MAX_DTR;
+			break;
+		case SD_HSMODE_ENABLE:
+			clock = HIGH_SPEED_MAX_DTR;
+			break;
+		default:
+			break;
+		}
+	}
+
+	return clock;
+}
+
+int
+sdioh_set_driver_strength(struct sdio_func *func, uint8 level);
+
+void
+sdioh_set_sdio_params(sdioh_info_t *sd)
+{
+	printf("%s: sd_hsmode=%d, sd_uhsimode=%d, sd_ds=%s, sd_timing=%d, sd_clock=%d\n",
+		__FUNCTION__, sd_hsmode, sd_uhsimode, sd_ds, sd_timing, sd_clock);
+
+	if (*sd_ds != DRVSTRN_IGNORE_CHAR) {
+		int ds_offset = (int)DRVSTRN_MAX_CHAR - (int)(*sd_ds);
+		if ((ds_offset >= 0) && (ds_offset <= MAX_DTS_INDEX)) {
+			ds_offset = MAX_DTS_INDEX - ds_offset;
+			sdioh_set_driver_strength(sd->func[0], (DTS_vals[ds_offset]));
+		}
+	}
+
+	if (sd_timing >= 0)
+		sdmmc_set_timing(sd, sd_timing);
+
+	if (sd_clock > 1) {
+		sd->func[0]->card->cis.max_dtr = sd_clock;
+		sdmmc_set_clock_rate(sd, sd_clock);
+	}
+	sd->sd_clk_rate = sdmmc_get_clock_rate(sd);
+	printf("%s: sd_clk_rate = %u\n", __FUNCTION__, sd->sd_clk_rate);
+}
+
+void
+sdioh_init_sdio_params(sdioh_info_t *sd, struct sdio_func *func)
+{
+	if (sd_hsmode == SD_DEFAULT)
+		sd_hsmode = sdioh_hsmode_lookup(func->device);
+
+	if (sd_uhsimode == SD_DEFAULT)
+		sd_uhsimode = sdioh_uhsimode_lookup(func->device);
+
+	if (*sd_ds == DRVSTRN_IGNORE_CHAR) {
+		sd_ds[0] = sdioh_sdmode_to_ds(sd_hsmode, sd_uhsimode);
+		sd_ds[0] = sdioh_ds_lookup(func->device);
+	}
+
+	if (sd_timing == SD_DEFAULT) {
+		sd_timing = sdioh_sdmode_to_timing(sd_hsmode, sd_uhsimode);
+		sd_timing = sdioh_timing_lookup(func->device);
+	}
+
+	if (sd_clock == 1) {
+		sd_clock = sdioh_sdmode_to_clock(sd_hsmode, sd_uhsimode);
+		sd_clock = sdioh_clock_lookup(func->device);
+	}
+}
 
 static int
 sdioh_sdmmc_card_enablefuncs(sdioh_info_t *sd)
@@ -265,6 +609,7 @@ sdioh_set_driver_strength(struct sdio_func *func, uint8 level)
 	} else {
 		sd_info(("SYNA: sd_ds set cccr driver strength 0x%x\n", reg));
 	}
+	DHD_ERROR(("%s: After change: sd driver strength is 0x%x\n", __FUNCTION__, level));
 done:
 	sdio_release_host(func);
 	return err;
@@ -303,10 +648,8 @@ sdioh_attach(osl_t *osh, struct sdio_func *func)
 	sd->fake_func0.num = 0;
 	sd->fake_func0.card = func->card;
 	sd->func[0] = &sd->fake_func0;
-	if (sd_clock > 1) {
-		sd->func[0]->card->cis.max_dtr = sd_clock;
-		sdmmc_set_clock_rate(sd, sd_clock);
-	}
+	sdioh_init_sdio_params(sd, func);
+	sdioh_set_sdio_params(sd);
 #ifdef GLOBAL_SDMMC_INSTANCE
 	if (func->num == 2)
 		sd->func[1] = gInstance->func[1];
@@ -353,8 +696,6 @@ sdioh_attach(osl_t *osh, struct sdio_func *func)
 		goto fail;
 	}
 
-	sd->sd_clk_rate = sdmmc_get_clock_rate(sd);
-	printf("%s: sd clock rate = %u\n", __FUNCTION__, sd->sd_clk_rate);
 	sdioh_sdmmc_card_enablefuncs(sd);
 #if !defined(OOB_INTR_ONLY)
 	mutex_init(&sd->claim_host_mutex); // terence 20140926: fix for claim host issue
@@ -888,6 +1229,10 @@ sdioh_enable_hw_oob_intr(sdioh_info_t *sd, bool enable)
 		data = SDIO_SEPINT_MASK | SDIO_SEPINT_OE | SDIO_SEPINT_ACT_HI;
 	else
 		data = SDIO_SEPINT_ACT_HI;	/* disable hw oob interrupt */
+#ifdef OOB_INTR_ACTIVE_LOW
+	if (enable && (sd->adapter->intr_flags & IORESOURCE_IRQ_LOWLEVEL))
+		data &= ~SDIO_SEPINT_ACT_HI;
+#endif /* OOB_INTR_ACTIVE_LOW */
 
 	status = sdioh_request_byte(sd, SDIOH_WRITE, 0, SDIOD_CCCR_BRCM_SEPINT, &data);
 	return status;
@@ -1806,7 +2151,7 @@ static int sdio_sw_reset(sdioh_info_t *sd)
 	struct mmc_card *card = sd->func[0]->card;
 	int err = 0;
 
-#if defined(MMC_SW_RESET) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 18, 0)
+#if defined(MMC_SW_RESET)
 	/* MMC_SW_RESET */
 	printf("%s: call mmc_sw_reset\n", __FUNCTION__);
 	sdio_claim_host(sd->func[0]);
@@ -1816,7 +2161,7 @@ static int sdio_sw_reset(sdioh_info_t *sd)
 	err = mmc_sw_reset(card->host);
 #endif
 	sdio_release_host(sd->func[0]);
-#elif defined(MMC_HW_RESET) && LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0)
+#elif defined(MMC_HW_RESET)
 	/* MMC_HW_RESET */
 	printf("%s: call mmc_hw_reset\n", __FUNCTION__);
 	sdio_claim_host(sd->func[0]);
@@ -1831,8 +2176,7 @@ static int sdio_sw_reset(sdioh_info_t *sd)
 	err = mmc_hw_reset(card->host);
 #endif
 	sdio_release_host(sd->func[0]);
-#elif defined(BUS_POWER_RESTORE) && \
-LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 32) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
+#elif defined(BUS_POWER_RESTORE)
 	printf("%s: call mmc_power_restore_host\n", __FUNCTION__);
 	mmc_power_restore_host(card->host);
 #else
@@ -1840,13 +2184,11 @@ LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 32) && LINUX_VERSION_CODE < KERNEL_VE
 	printf("%s: call sdio_reset_comm\n", __FUNCTION__);
 	err = sdio_reset_comm(card);
 #endif
-	if (sd_clock > 1) {
-		card->cis.max_dtr = sd_clock;
-		sdmmc_set_clock_rate(sd, sd_clock);
-	}
 
 	if (err)
 		sd_err(("%s Failed, error = %d\n", __FUNCTION__, err));
+	else
+		sdioh_set_sdio_params(sd);
 
 	return err;
 }
@@ -1855,7 +2197,6 @@ LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 32) && LINUX_VERSION_CODE < KERNEL_VE
 int
 sdioh_start(sdioh_info_t *sd, int stage)
 {
-#if defined(OEM_ANDROID)
 	int ret = 0;
 
 	if (!sd) {
@@ -1940,7 +2281,6 @@ sdioh_start(sdioh_info_t *sd, int stage)
 		}
 	} else
 		sd_err(("%s Failed\n", __FUNCTION__));
-#endif /* defined(OEM_ANDROID) */
 
 	return (ret);
 }
@@ -1948,7 +2288,6 @@ sdioh_start(sdioh_info_t *sd, int stage)
 int
 sdioh_stop(sdioh_info_t *sd)
 {
-#if defined(OEM_ANDROID)
 	/* MSM7201A Android sdio stack has bug with interrupt
 		So internaly within SDIO stack they are polling
 		which cause issue when device is turned off. So
@@ -1975,20 +2314,25 @@ sdioh_stop(sdioh_info_t *sd)
 	}
 	else
 		sd_err(("%s Failed\n", __FUNCTION__));
-#if !defined(MMC_SW_RESET) && !defined(MMC_HW_RESET)
-#if defined(BUS_POWER_RESTORE) && \
-LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 32) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
+#if defined(MMC_HW_RESET) && defined(MMC_POWER_OFF_PATCH)
+	/* MMC_POWER_OFF_PATCH */
+	if (sd->func[0]) {
+		struct mmc_card *card = sd->func[0]->card;
+		printf("%s: call mmc_power_off\n", __FUNCTION__);
+		sdio_claim_host(sd->func[0]);
+		mmc_power_off(card->host);
+		sdio_release_host(sd->func[0]);
+	}
+#elif defined(BUS_POWER_RESTORE)
 	if (sd->func[0]) {
 		struct mmc_card *card = sd->func[0]->card;
 		printf("%s: call mmc_power_save_host\n", __FUNCTION__);
 		mmc_power_save_host(card->host);
 	}
 #endif
-#endif
 #if !defined(OOB_INTR_ONLY)
 	sdio_claim_host_unlock_local(sd);
 #endif
-#endif /* defined(OEM_ANDROID) */
 	return (0);
 }
 
